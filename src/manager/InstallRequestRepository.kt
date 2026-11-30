@@ -270,6 +270,85 @@ object InstallRequestRepository {
         }
     }
 
+    // all requests of the user which are currently approved
+    suspend fun findApprovedRequestsForUser(userId: String): List<InstallRequestRecord> {
+        return try {
+            DatabaseManager.transaction {
+                InstallRequestTable.selectAll()
+                    .where { (InstallRequestTable.userId eq userId) and (InstallRequestTable.status eq RequestStatus.APPROVED) }
+                    .orderBy(InstallRequestTable.requestedAt, SortOrder.DESC)
+                    .toList()
+                    .toRecords()
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logger.error("Failed to find approved requests for user $userId", e)
+            throw e
+        }
+    }
+
+    // the most recent approved request of every app (the app is currently approved), newest first.
+    // Requests with a review thread are preferred, so there is a thread to report changes in
+    suspend fun findLatestApprovedRequestPerApp(): List<InstallRequestRecord> {
+        return try {
+            DatabaseManager.transaction {
+                InstallRequestTable.selectAll()
+                    .where { InstallRequestTable.status eq RequestStatus.APPROVED }
+                    .orderBy(InstallRequestTable.requestedAt, SortOrder.DESC)
+                    .toList()
+                    .groupBy { it[InstallRequestTable.appId] }
+                    .values
+                    .map { rows -> rows.firstOrNull { it[InstallRequestTable.reviewMessageTs] != null } ?: rows.first() }
+                    .toRecords()
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logger.error("Failed to find the approved apps", e)
+            throw e
+        }
+    }
+
+    // adds an entry to the history without changing the request (and its state id)
+    suspend fun addHistoryNote(
+        record: InstallRequestRecord,
+        actorType: String,
+        action: String,
+        reason: RequestDecisionReason?,
+        message: String?
+    ) {
+        try {
+            DatabaseManager.transaction {
+                InstallRequestHistoryTable.insert {
+                    it[requestId] = record.requestId
+                    it[status] = record.status.name
+                    it[actorId] = null
+                    it[this.actorType] = actorType
+                    it[this.action] = action
+                    it[this.reason] = reason?.name
+                    it[this.message] = message?.take(2000)
+                    it[createdAt] = Clock.System.now()
+                    it[stateId] = record.stateId
+                }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logger.error("Failed to add the history note $action to request ${record.requestId}", e)
+            throw e
+        }
+    }
+
+    // the newest history action of the request, out of the given actions
+    suspend fun latestHistoryAction(requestId: String, actions: Collection<String>): String? {
+        return DatabaseManager.transaction {
+            InstallRequestHistoryTable.select(InstallRequestHistoryTable.action)
+                .where { (InstallRequestHistoryTable.requestId eq requestId) and (InstallRequestHistoryTable.action inList actions) }
+                .orderBy(InstallRequestHistoryTable.id, SortOrder.DESC)
+                .limit(1)
+                .singleOrNull()
+                ?.get(InstallRequestHistoryTable.action)
+        }
+    }
+
     // loads the scopes of all given requests with ONE query, instead of one query per request
     private suspend fun loadScopes(requestIds: Collection<String>): Map<String, List<ScopeIdentity>> {
         if (requestIds.isEmpty()) return emptyMap()
@@ -439,6 +518,67 @@ object InstallRequestRepository {
         }
     }
 
+    // a marker for the expectedStateId parameters, which means that the state id is not checked
+    const val ANY_STATE = "\u0000ANY"
+
+    // the where clause for an update, if expectedStateId is not ANY_STATE, the update is only done if the state id
+    // still matches (compare-and-set), so two simultaneous actions on the same request can not both succeed
+    private fun stateCondition(requestId: String, expectedStateId: String?): Op<Boolean> {
+        val byId = InstallRequestTable.requestId eq requestId
+        return when (expectedStateId) {
+            ANY_STATE -> byId
+            null -> byId and InstallRequestTable.stateId.isNull()
+            else -> byId and (InstallRequestTable.stateId eq expectedStateId)
+        }
+    }
+
+    // returns the new state id, or null if the state id did not match expectedStateId (someone else changed the request)
+    suspend fun updateResolutionIfState(
+        requestId: String,
+        expectedStateId: String?,
+        newStatus: RequestStatus,
+        resolution: RequestDecision,
+        resolvedBy: String,
+        resolutionMessage: String?,
+        actorType: String = "ADMIN",
+        action: String = resolution.name,
+        reason: RequestDecisionReason = RequestDecisionReason.MANUAL_OVERRIDE
+    ): String? {
+        val now = Clock.System.now()
+        val newState = randomString(20)
+        try {
+            return DatabaseManager.transaction {
+                val updated = InstallRequestTable.update({ stateCondition(requestId, expectedStateId) }) {
+                    it[status] = newStatus
+                    it[this.resolution] = resolution
+                    it[this.resolvedBy] = resolvedBy
+                    it[resolvedAt] = now
+                    it[this.resolutionMessage] = resolutionMessage
+                    it[updatedAt] = now
+                    it[stateId] = newState
+                }
+                if (updated == 0) return@transaction null
+
+                InstallRequestHistoryTable.insert {
+                    it[InstallRequestHistoryTable.requestId] = requestId
+                    it[InstallRequestHistoryTable.status] = newStatus.name
+                    it[InstallRequestHistoryTable.actorId] = resolvedBy
+                    it[InstallRequestHistoryTable.actorType] = actorType
+                    it[InstallRequestHistoryTable.action] = action
+                    it[InstallRequestHistoryTable.reason] = reason.name
+                    it[InstallRequestHistoryTable.message] = resolutionMessage
+                    it[InstallRequestHistoryTable.createdAt] = now
+                    it[InstallRequestHistoryTable.stateId] = newState
+                }
+                newState
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logger.error("Error updating resolution for request $requestId", e)
+            throw e
+        }
+    }
+
     suspend fun updateResolution(
         requestId: String,
         newStatus: RequestStatus,
@@ -483,6 +623,18 @@ object InstallRequestRepository {
         return newState
     }
 
+    // like updateStatus, but returns null (and changes nothing) if the state id does not match expectedStateId
+    suspend fun updateStatusIfState(
+        requestId: String,
+        expectedStateId: String?,
+        newStatus: RequestStatus,
+        actorId: String?,
+        actorType: String,
+        action: String,
+        reason: RequestDecisionReason?,
+        message: String?
+    ): String? = updateStatusInternal(requestId, expectedStateId, newStatus, actorId, actorType, action, reason, message)
+
     suspend fun updateStatus(
         requestId: String,
         newStatus: RequestStatus,
@@ -491,16 +643,29 @@ object InstallRequestRepository {
         action: String,
         reason: RequestDecisionReason?,
         message: String?
-    ): String {
+    ): String = updateStatusInternal(requestId, ANY_STATE, newStatus, actorId, actorType, action, reason, message)
+        ?: throw IllegalStateException("Request $requestId does not exist")
+
+    private suspend fun updateStatusInternal(
+        requestId: String,
+        expectedStateId: String?,
+        newStatus: RequestStatus,
+        actorId: String?,
+        actorType: String,
+        action: String,
+        reason: RequestDecisionReason?,
+        message: String?
+    ): String? {
         val now = Clock.System.now()
         val newStateId = randomString(20)
         try {
-            DatabaseManager.transaction {
-                InstallRequestTable.update({ InstallRequestTable.requestId eq requestId }) {
+            return DatabaseManager.transaction {
+                val updated = InstallRequestTable.update({ stateCondition(requestId, expectedStateId) }) {
                     it[status] = newStatus
                     it[updatedAt] = now
                     it[stateId] = newStateId
                 }
+                if (updated == 0) return@transaction null
 
                 InstallRequestHistoryTable.insert {
                     it[InstallRequestHistoryTable.requestId] = requestId
@@ -513,13 +678,13 @@ object InstallRequestRepository {
                     it[InstallRequestHistoryTable.createdAt] = now
                     it[InstallRequestHistoryTable.stateId] = newStateId
                 }
+                newStateId
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger.error("Error updating status for request $requestId", e)
             throw e
         }
-        return newStateId
     }
 
     suspend fun getScopeRules(): List<ScopeRule> {

@@ -263,14 +263,21 @@ object AppInfoHandler {
 
         return when (action) {
             AppAdminAction.APPROVE -> {
-                if (details.restriction != null) InstallRequestRepository.unrestrictApp(appId)
                 if (request != null) {
-                    SlackInteractionHandler.performApprove(userId, request, reason)
+                    // same rule as for the approve button in the review channel
+                    if (request.userId == userId && !Config.ALLOW_APPROVING_OWN) {
+                        return failed("You requested this app yourself, another team member needs to approve it.")
+                    }
+                    if (!SlackInteractionHandler.performApprove(userId, request, reason)) {
+                        return failed("The request was changed by someone else in the meantime, please try again.")
+                    }
+                    if (details.restriction != null) InstallRequestRepository.unrestrictApp(appId)
                     ok("The request ${request.requestId} of <@${request.userId}> was approved.")
                 } else {
                     if (!SlackManager.approveApp(appId, null, SharedData.enterpriseId, null)) {
                         return failed("Slack did not accept the approval, check the logs.")
                     }
+                    if (details.restriction != null) InstallRequestRepository.unrestrictApp(appId)
                     log(":white_check_mark: $appText was approved for the organisation by <@$userId>$reasonText.")
                     ok("The app was approved for the organisation.")
                 }
@@ -278,7 +285,9 @@ object AppInfoHandler {
 
             AppAdminAction.RESTRICT -> {
                 if (request != null) {
-                    SlackInteractionHandler.performRestrict(userId, request, reason)
+                    if (!SlackInteractionHandler.performRestrict(userId, request, reason)) {
+                        return failed("The request was changed by someone else in the meantime, please try again.")
+                    }
                 } else {
                     InstallRequestRepository.restrictApp(appId, details.name.take(100), userId, reason)
                     if (!SlackManager.restrictApp(appId, null, SharedData.enterpriseId, null)) {

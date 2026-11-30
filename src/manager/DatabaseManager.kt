@@ -106,6 +106,7 @@ object DatabaseManager {
                     ScopeRulesTable,
                     CustomUserRuleTable,
                     ProtectedAppTable,
+                    AppConfigSnapshotTable,
                 )
                 MigrationTable.batchInsert(migrationFiles) {
                     this[MigrationTable.migration] = it

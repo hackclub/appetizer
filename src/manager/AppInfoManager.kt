@@ -239,6 +239,41 @@ object AppInfoManager {
             .toList()
     }
 
+    // apps.about.info (undocumented), it has the scopes (with the unfurl domains in the descriptions of the links
+    // scopes), shortcuts, slash commands (not always!), the app home and some features. Null if it failed
+    suspend fun getAboutInfo(id: String): JsonObject? {
+        require(id.isNotBlank()) { "id cannot be blank" }
+        require(id.startsWith("A")) { "id must start with A" }
+        require(canBeUsed()) { "Client tokens are not valid" }
+
+        return try {
+            val response = SharedData.httpClient.get("https://slack.com/api/apps.about.info") {
+                parameter("token", Config.SLACK_CLIENT_TOKEN)
+                parameter("app_id", id)
+                if (SharedData.rawDCookie) {
+                    header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
+                } else {
+                    cookie("d", Config.SLACK_SESSION_COOKIE)
+                }
+            }
+            if (!response.status.isSuccess()) {
+                logger.warn("Failed to get apps.about.info for $id: ${response.status}")
+                return null
+            }
+            val json = SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
+            if (json["ok"]?.jsonPrimitiveOrNull?.booleanOrNull != true) {
+                logger.warn("Failed to get apps.about.info for $id: ${json["error"]?.jsonPrimitiveOrNull?.contentOrNull}")
+                return null
+            }
+            json
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn("Failed to get apps.about.info for $id", e)
+            null
+        }
+    }
+
     private suspend fun appProfile(id: String): JsonObject {
         val url = "https://slack.com/api/apps.profile.get"
 

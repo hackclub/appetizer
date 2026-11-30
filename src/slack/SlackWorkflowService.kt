@@ -182,12 +182,14 @@ object SlackWorkflowService {
                             value(buttonValue)
                             style("primary")
                         }
-            //                    button {
-            //                        text("Undo", true)
-            //                        actionId("review_undo")
-            //                        value(request.id)
-            //                        style("danger")
-            //                    }
+                        // the automatic denial does not cancel the request in slack (the user can still withdraw it or
+                        // request a manual review), so the team needs a way to deny it for good
+                        button {
+                            text("Deny", true)
+                            actionId("review_deny")
+                            value(buttonValue)
+                            style("danger")
+                        }
                         button {
                             text("Restrict", true)
                             actionId("review_restrict")
@@ -2495,6 +2497,13 @@ object SlackWorkflowService {
                     actionId("review_approve")
                     value(buttonValue)
                     style("primary")
+                }
+                // automatically denied requests are still pending in slack, so they can be denied for good
+                button {
+                    text("Deny", true)
+                    actionId("review_deny")
+                    value(buttonValue)
+                    style("danger")
                 }
                 button {
                     text("Restrict", true)

@@ -48,6 +48,11 @@ object SlackInteractionHandler {
         val responseUrl = jsonObject["response_url"]?.jsonPrimitive?.contentOrNull
             ?.let { Url(it) }
             ?: throw IllegalArgumentException("response_url is missing")
+        // we post replies to the response url, so it must point to slack (and nowhere else)
+        if (responseUrl.protocol != URLProtocol.HTTPS || responseUrl.host != "hooks.slack.com") {
+            logger.warn("Ignoring slash command with an unexpected response_url host: ${responseUrl.host}")
+            return
+        }
         if (command != Config.SLACK_SLASH_COMMAND) {
             logger.warn("Received slash command with unexpected command '$command'. Command must be '${Config.SLACK_SLASH_COMMAND}', maybe check the config or the app's slash command configuration.")
             SlackWorkflowService.sendUnknownCommandMessage(responseUrl)
@@ -216,6 +221,13 @@ object SlackInteractionHandler {
             return
         }
 
+        // only open requests can be approved (pending review, or automatically denied and overridden)
+        if (record.resolution != null || (record.status != RequestStatus.PENDING_REVIEW && record.status != RequestStatus.DENIED)) {
+            logger.warn("User $userId tried to approve request $requestId, but it is already resolved (${record.status}/${record.resolution})")
+            openAlreadyResolvedError(triggerId)
+            return
+        }
+
         if (!isAdmin(userId) && InstallRequestRepository.isAppProtected(record.appId)) {
             logger.warn("User $userId tried to approve the protected app ${record.appId}")
             SlackManager.openView(
@@ -263,14 +275,18 @@ object SlackInteractionHandler {
             }
         }
 
-        performApprove(userId, record, null)
+        if (!performApprove(userId, record, null)) {
+            openStateMismatchError(triggerId)
+        }
     }
 
-    // approves the request (database, slack, review message, dm and log), the caller has to check the permissions
-    internal suspend fun performApprove(userId: String, record: InstallRequestRecord, note: String?) {
+    // approves the request (database, slack, review message, dm and log), the caller has to check the permissions.
+    // Returns false if the request was changed in the meantime (the state id of the record is outdated)
+    internal suspend fun performApprove(userId: String, record: InstallRequestRecord, note: String?): Boolean {
         val requestId = record.requestId
-        val stateId = InstallRequestRepository.updateResolution(
+        val stateId = InstallRequestRepository.updateResolutionIfState(
             requestId = requestId,
+            expectedStateId = record.stateId,
             newStatus = RequestStatus.APPROVED,
             resolution = RequestDecision.APPROVED,
             resolvedBy = userId,
@@ -278,14 +294,18 @@ object SlackInteractionHandler {
             actorType = "ADMIN",
             action = "APPROVE",
             reason = RequestDecisionReason.MANUAL_OVERRIDE
-        )
+        ) ?: run {
+            logger.warn("Request $requestId was changed while $userId approved it")
+            return false
+        }
 
-        SlackManager.approveApp(
+        val slackOk = SlackManager.approveApp(
             record.appId,
             record.teamId,
             record.enterpriseId.takeIf { record.teamId == null },
             record.requestId
         )
+        if (!slackOk) reportSlackFailure(record, "approval")
 
         SlackWorkflowService.updateReviewMessage(
             record = record.copy(stateId = stateId),
@@ -323,6 +343,29 @@ object SlackInteractionHandler {
             actorId = userId,
             appId = record.appId,
             action = RequestDecision.APPROVED
+        )
+        return true
+    }
+
+    // the database was updated, but slack did not accept the change, so the team must check it manually
+    private suspend fun reportSlackFailure(record: InstallRequestRecord, what: String) {
+        logger.error("Slack did not accept the $what of request ${record.requestId} (${record.appId})")
+        val text = ":warning: Slack did not accept the $what of this request (it may have been resolved in the meantime). Please check the request in the Slack admin dashboard."
+        val ts = record.reviewMessageTs
+        if (ts != null) {
+            SlackWorkflowService.postReviewThreadUpdate(record.reviewChannelId ?: Config.SLACK_CHANNEL_REVIEW, ts, null, text)
+        } else {
+            SlackManager.sendTextMessage(Config.SLACK_CHANNEL_LOG, "$text (request `${record.requestId}`)")
+        }
+    }
+
+    private suspend fun openAlreadyResolvedError(triggerId: String) {
+        SlackManager.openView(
+            triggerId,
+            SlackWorkflowService.buildInfoModal(
+                "Already resolved",
+                ":information_source: This request was already resolved, this action is no longer possible."
+            )
         )
     }
 
@@ -387,6 +430,17 @@ object SlackInteractionHandler {
             return
         }
 
+        // only resolved requests (or automatically approved ones) can be undone
+        val undoable = record.resolution == RequestDecision.APPROVED ||
+                record.resolution == RequestDecision.DENIED ||
+                record.resolution == RequestDecision.RESTRICTED ||
+                (record.resolution == null && record.status == RequestStatus.APPROVED)
+        if (!undoable) {
+            logger.warn("Cannot undo resolution for request $requestId: nothing to undo (${record.status}/${record.resolution})")
+            openAlreadyResolvedError(triggerId)
+            return
+        }
+
         if (record.stateId != stateId) {
             logger.warn("State ID mismatch for request $requestId: expected $stateId, got ${record.stateId}")
             openStateMismatchError(triggerId)
@@ -406,13 +460,9 @@ object SlackInteractionHandler {
             logger.warn("Could not opened view, just clearing ")
         }
 
-        SlackManager.clearResolution(record.appId, record.teamId, record.enterpriseId)
-        if (InstallRequestRepository.isAppRestricted(record.appId)) {
-            InstallRequestRepository.unrestrictApp(record.appId)
-        }
-
-        val stateId = InstallRequestRepository.updateResolution(
+        val stateId = InstallRequestRepository.updateResolutionIfState(
             requestId = requestId,
+            expectedStateId = record.stateId,
             newStatus = RequestStatus.DENIED,
             resolution = RequestDecision.UNDONE,
             resolvedBy = userId,
@@ -420,7 +470,22 @@ object SlackInteractionHandler {
             actorType = "ADMIN",
             action = "UNDO",
             reason = RequestDecisionReason.RESOLUTION_UNDONE
+        ) ?: run {
+            logger.warn("Request $requestId was changed while $userId undid it")
+            openStateMismatchError(triggerId)
+            return
+        }
+
+        // exactly one of team id and enterprise id must be passed (like for approve/cancel/restrict)
+        val cleared = SlackManager.clearResolution(
+            record.appId,
+            record.teamId,
+            record.enterpriseId.takeIf { record.teamId == null }
         )
+        if (!cleared) reportSlackFailure(record, "undo")
+        if (InstallRequestRepository.isAppRestricted(record.appId)) {
+            InstallRequestRepository.unrestrictApp(record.appId)
+        }
 
         SlackWorkflowService.updateReviewMessage(
             record = record.copy(stateId = stateId),
@@ -542,8 +607,17 @@ object SlackInteractionHandler {
             return
         }
 
-        val newStateId = InstallRequestRepository.updateResolution(
+        // only open requests can be denied: waiting for a review, or automatically denied (an automatic denial does
+        // not cancel the request in slack, the user could still withdraw it or request a manual review)
+        if (record.resolution != null || (record.status != RequestStatus.PENDING_REVIEW && record.status != RequestStatus.DENIED)) {
+            logger.warn("User $userId tried to deny request $requestId, but it is not pending (${record.status}/${record.resolution})")
+            if (triggerId != null) openAlreadyResolvedError(triggerId)
+            return
+        }
+
+        val newStateId = InstallRequestRepository.updateResolutionIfState(
             requestId = requestId,
+            expectedStateId = record.stateId,
             newStatus = RequestStatus.DENIED,
             resolution = RequestDecision.DENIED,
             resolvedBy = userId,
@@ -551,14 +625,19 @@ object SlackInteractionHandler {
             actorType = "ADMIN",
             action = "DENY",
             reason = RequestDecisionReason.MANUAL_OVERRIDE
-        )
+        ) ?: run {
+            logger.warn("Request $requestId was changed while $userId denied it")
+            if (triggerId != null) SlackWorkflowService.openStateMismatchMessage(triggerId)
+            return
+        }
 
-        SlackManager.cancelAppRequest(
+        val cancelled = SlackManager.cancelAppRequest(
             record.appId,
             record.teamId,
             record.enterpriseId.takeIf { record.teamId == null },
             record.requestId
         )
+        if (!cancelled) reportSlackFailure(record, "denial")
 
         SlackWorkflowService.updateReviewMessage(
             record = record.copy(stateId = newStateId),
@@ -634,21 +713,24 @@ object SlackInteractionHandler {
             return
         }
 
-        performRestrict(userId, record, reason)
+        if (record.resolution == RequestDecision.RESTRICTED) {
+            logger.warn("User $userId tried to restrict request $requestId, but it is already restricted")
+            if (triggerId != null) openAlreadyResolvedError(triggerId)
+            return
+        }
+
+        if (!performRestrict(userId, record, reason)) {
+            if (triggerId != null) SlackWorkflowService.openStateMismatchMessage(triggerId)
+        }
     }
 
-    // restricts the app of the request (database, slack, review message, dm and log), the caller has to check the permissions
-    internal suspend fun performRestrict(userId: String, record: InstallRequestRecord, reason: String?) {
+    // restricts the app of the request (database, slack, review message, dm and log), the caller has to check the permissions.
+    // Returns false if the request was changed in the meantime (the state id of the record is outdated)
+    internal suspend fun performRestrict(userId: String, record: InstallRequestRecord, reason: String?): Boolean {
         val requestId = record.requestId
-        InstallRequestRepository.restrictApp(
-            appId = record.appId,
-            appName = record.appName,
-            restrictedBy = userId,
-            reason = reason
-        )
-
-        val stateId = InstallRequestRepository.updateResolution(
+        val stateId = InstallRequestRepository.updateResolutionIfState(
             requestId = requestId,
+            expectedStateId = record.stateId,
             newStatus = RequestStatus.DENIED,
             resolution = RequestDecision.RESTRICTED,
             resolvedBy = userId,
@@ -656,14 +738,25 @@ object SlackInteractionHandler {
             actorType = "ADMIN",
             action = "RESTRICT",
             reason = RequestDecisionReason.RESTRICTED_APPLICATION
+        ) ?: run {
+            logger.warn("Request $requestId was changed while $userId restricted it")
+            return false
+        }
+
+        InstallRequestRepository.restrictApp(
+            appId = record.appId,
+            appName = record.appName,
+            restrictedBy = userId,
+            reason = reason
         )
 
-        SlackManager.restrictApp(
+        val restricted = SlackManager.restrictApp(
             record.appId,
             record.teamId,
             record.enterpriseId.takeIf { record.teamId == null },
             record.requestId
         )
+        if (!restricted) reportSlackFailure(record, "restriction")
 
         SlackWorkflowService.updateReviewMessage(
             record = record.copy(stateId = stateId),
@@ -702,6 +795,7 @@ object SlackInteractionHandler {
             appId = record.appId,
             action = RequestDecision.RESTRICTED
         )
+        return true
     }
 
     private suspend fun handleUserCheckVerification(userId: String, requestId: String) {
@@ -744,15 +838,19 @@ object SlackInteractionHandler {
             }
         }
 
-        val stateId = InstallRequestRepository.updateStatus(
+        val stateId = InstallRequestRepository.updateStatusIfState(
             requestId = requestId,
+            expectedStateId = record.stateId,
             newStatus = RequestStatus.PENDING_REVIEW,
             actorId = userId,
             actorType = "USER",
             action = "REQUEST_REVIEW",
             reason = RequestDecisionReason.USER_REQUESTED_REVIEW,
             message = "User requested manual review"
-        )
+        ) ?: run {
+            logger.warn("Request $requestId was changed while $userId requested a review")
+            return
+        }
 
         SlackWorkflowService.updateReviewMessage(
             record = record.copy(stateId = stateId),
@@ -804,15 +902,19 @@ object SlackInteractionHandler {
             }
         }
 
-        val stateId = InstallRequestRepository.updateStatus(
+        val stateId = InstallRequestRepository.updateStatusIfState(
             requestId = requestId,
+            expectedStateId = record.stateId,
             newStatus = RequestStatus.WITHDRAWN,
             actorId = userId,
             actorType = "USER",
             action = "WITHDRAW",
             reason = RequestDecisionReason.USER_WITHDRAWN,
             message = "User withdrew request"
-        )
+        ) ?: run {
+            logger.warn("Request $requestId was changed while $userId withdrew it")
+            return
+        }
 
         SlackWorkflowService.updateReviewMessage(
             record = record.copy(stateId = stateId),

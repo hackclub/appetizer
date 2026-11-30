@@ -19,7 +19,8 @@ import com.fantamomo.slack.approver.model.*
 //    - REVIEW / BLOCK: see a) and b)
 //    a) If the request contains at least one scope blocked by a custom user rule, the request is denied.
 //    b) If the request contains at least one scope a custom user rule requires a review for, the request is forwarded for review.
-// 7. If all restricted scopes in the request were previously approved for the user, the request is automatically approved.
+// 7. If all restricted scopes in the request were previously approved for the user (same scope and token type),
+//    the request is automatically approved. Blocked scopes are never approved this way.
 // 8. If the request contains at least one blocked scope, the request is denied.
 // 9. If the request contains at least one scope requiring manual review, the request is forwarded for review.
 // 10. If the user is unverified and requests scopes that are not explicitly allowed for unverified users, the request is denied.
@@ -122,10 +123,14 @@ object DecisionEngine {
         // scopes which would not be allowed by the scope rules, but are allowed by a custom user rule
         val userAllowedOverriddenScopes = mutableListOf<String>()
         val appliedUserRules = mutableSetOf<CustomUserRule>()
+        // the scopes (with their token type) which would need a review or are not allowed for unverified users,
+        // used to check if they were previously approved
+        val reviewOrUnverifiedIdentities = mutableSetOf<ScopeIdentity>()
 
         for ((name, _, _, tokenType1) in context.request.scopes) {
             val scopeName = name.trim()
             val tokenType = tokenType1.trim()
+            val identity = ScopeIdentity(scopeName.lowercase(), tokenType.lowercase())
 
             val globalAction = evaluateScopeRules(context, scopeName, tokenType)
 
@@ -159,7 +164,10 @@ object DecisionEngine {
                             else evaluateScopeRules(context, scopeName, tokenType, isVerified = true)
                         when (verifiedAction) {
                             RuleAction.BLOCK -> blockedScopes.add(scopeName)
-                            RuleAction.REVIEW -> reviewScopes.add(scopeName)
+                            RuleAction.REVIEW -> {
+                                reviewScopes.add(scopeName)
+                                reviewOrUnverifiedIdentities.add(identity)
+                            }
                             RuleAction.ALLOW, null ->
                                 if (!allowedWithoutUserRule) userAllowedOverriddenScopes.add(scopeName)
                         }
@@ -170,10 +178,16 @@ object DecisionEngine {
 
             when (globalAction) {
                 RuleAction.BLOCK -> blockedScopes.add(scopeName)
-                RuleAction.REVIEW -> reviewScopes.add(scopeName)
+                RuleAction.REVIEW -> {
+                    reviewScopes.add(scopeName)
+                    reviewOrUnverifiedIdentities.add(identity)
+                }
                 RuleAction.ALLOW -> { /* explicitly allowed */ }
                 // no rule matches, so the scope is only allowed for verified users
-                null -> if (!context.isUserVerified) unallowedForUnverifiedScopes.add(scopeName)
+                null -> if (!context.isUserVerified) {
+                    unallowedForUnverifiedScopes.add(scopeName)
+                    reviewOrUnverifiedIdentities.add(identity)
+                }
             }
         }
 
@@ -205,15 +219,18 @@ object DecisionEngine {
             )
         }
 
-        val allNonAllowedScopes = (blockedScopes + reviewScopes + unallowedForUnverifiedScopes).distinct()
-
         val previousApprovedRequests = context.previousRequests.filter { prev ->
             !prev.isEnterprise && (prev.status == RequestStatus.APPROVED || prev.resolution == RequestDecision.APPROVED)
         }
-        val previouslyApprovedScopeNames = previousApprovedRequests.flatMap { it.scopes.map { s -> s.name.trim().lowercase() } }.toSet()
+        // compared with the token type, because e.g. a user token `chat:write` (posting as the user)
+        // is something completely different from a bot token `chat:write`
+        val previouslyApprovedScopes = previousApprovedRequests
+            .flatMap { it.scopes.map { s -> ScopeIdentity(s.name.trim().lowercase(), s.tokenType.trim().lowercase()) } }
+            .toSet()
 
-        if (previousApprovedRequests.isNotEmpty()) {
-            val newlyRestrictedScopes = allNonAllowedScopes.filter { scope -> !previouslyApprovedScopeNames.contains(scope.lowercase()) }
+        // blocked scopes can never be approved automatically, even if they were approved before the rule was added
+        if (previousApprovedRequests.isNotEmpty() && blockedScopes.isEmpty()) {
+            val newlyRestrictedScopes = reviewOrUnverifiedIdentities.filter { it !in previouslyApprovedScopes }
             // 7. if the request has been previously approved with some restricted scopes, but no new restricted scopes, approve the request
             if (newlyRestrictedScopes.isEmpty()) {
                 return if (context.isUserVerified) {

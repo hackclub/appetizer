@@ -54,26 +54,33 @@ object AppManager {
             while (true) {
                 // get all pending requests, maybe we missed one
                 val requests: MutableList<AppRequested> = mutableListOf()
-                var foundRequests = 0
+                // only if every list call succeeded, we know the complete set of pending requests.
+                // Otherwise, we would treat all requests we could not load as "resolved by a third party"
+                var complete = true
                 try {
-                    val appRequests = listAppRequests(null)
-                    foundRequests += appRequests.size
-                    requests.addAll(appRequests)
+                    requests.addAll(listAppRequests(null))
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    complete = false
                     logger.error("Error loading initial requests from Slack API", e)
                 }
                 for (workspace in SharedData.workspaces) {
                     try {
-                        val appRequests = listAppRequests(workspace)
-                        foundRequests += appRequests.size
-                        requests.addAll(appRequests)
+                        requests.addAll(listAppRequests(workspace))
                     } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        complete = false
                         logger.error("Error loading requests from Slack API for workspace $workspace", e)
                     }
                 }
-                //logger.info("Found $foundRequests pending requests")
 
-                checkCurrentPendingRequests(requests)
+                try {
+                    // the same request can be returned by the enterprise and the workspace list
+                    checkCurrentPendingRequests(requests.distinctBy { it.id }, complete)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    logger.error("Error checking the current pending requests", e)
+                }
 
                 firstListRequestRun = false
 
@@ -84,19 +91,27 @@ object AppManager {
         while (isActive && !running.isCompleted) {
             val request = requests.receive()
             launch {
-                handleRequest(request)
+                // an exception must not cancel the whole AppManager (and with it the polling loop)
+                try {
+                    handleRequest(request)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    logger.error("Failed to handle request ${request.id}", e)
+                }
             }
         }
     }
 
-    private suspend fun checkCurrentPendingRequests(requests: List<AppRequested>) {
+    private suspend fun checkCurrentPendingRequests(requests: List<AppRequested>, complete: Boolean) {
         val requestIds = requests.mapTo(HashSet(requests.size)) { it.id }
         val pendingRequests = InstallRequestRepository.allPendingRequests()
 
         if (requests.isEmpty() && pendingRequests.isEmpty()) return
 
         val newRequests = requests.filter { it.id !in pendingRequests }
-        val noLongerRequests = pendingRequests.filter { it !in requestIds }
+        // if we could not load all pending requests from slack, we can not know which requests are no longer pending
+        val noLongerRequests = if (complete) pendingRequests.filter { it !in requestIds } else emptyList()
+        if (!complete) logger.warn("Could not load all pending requests from Slack, skipping the check for requests which are no longer pending")
 
         logger.info("Found ${newRequests.size} new requests and ${noLongerRequests.size} which are no longer pending (there are currently ${requests.size} pending requests)")
         incomingAppRequests(newRequests)
@@ -129,8 +144,9 @@ object AppManager {
             return
         }
 
-        val stateId = InstallRequestRepository.updateResolution(
+        val stateId = InstallRequestRepository.updateResolutionIfState(
             requestId = requestId,
+            expectedStateId = request.stateId,
             newStatus = RequestStatus.WITHDRAWN,
             resolution = RequestDecision.WITHDRAWN,
             resolvedBy = "THIRD_PARTY",
@@ -138,7 +154,11 @@ object AppManager {
             actorType = "SLACK",
             action = "WITHDRAW",
             reason = RequestDecisionReason.THIRD_PARTY
-        )
+        ) ?: run {
+            // a team member resolved it in the meantime (which is probably why it is no longer pending)
+            logger.info("Request $requestId was changed in the meantime, not marking it as resolved by a third party")
+            return
+        }
 
         SlackWorkflowService.updateReviewMessage(
             record = request.copy(stateId = stateId),
@@ -203,17 +223,12 @@ object AppManager {
                 }
             }
             if (response.status.isSuccess()) {
-                val text = try {
-                    response.bodyAsText()
-                } catch (e: Exception) {
-                    logger.error("Failed to get response body", e)
-                    break
-                }
+                val text = response.bodyAsText()
                 val json = try {
                     SharedData.json.decodeFromString<Response>(text)
                 } catch (e: SerializationException) {
-                    logger.error("Failed to parse response $text", e)
-                    break
+                    // slack returns {"ok": false, "error": "..."} on errors, which can not be parsed as a Response
+                    throw IllegalStateException("Failed to parse admin.apps.requests.list response: ${text.take(500)}", e)
                 }
                 val appRequests = json.app_requests
                 if (appRequests.isEmpty()) break
@@ -224,13 +239,29 @@ object AppManager {
                     break
                 }
             } else {
-                logger.error("Failed to load initial requests: {}", response.status)
+                // previously this retried the same cursor forever, now the caller decides what to do
+                throw IllegalStateException("Failed to load app requests (workspace=$workspace): ${response.status}")
             }
         }
         return foundRequests
     }
 
+    // ids of requests which are currently handled, the same request can arrive via event and via polling at the same time
+    private val inFlightRequests: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
     suspend fun handleRequest(request: AppRequested) {
+        if (!inFlightRequests.add(request.id)) {
+            logger.info("Ignoring request {}, it is already being handled", request.id)
+            return
+        }
+        try {
+            handleRequestInternal(request)
+        } finally {
+            inFlightRequests.remove(request.id)
+        }
+    }
+
+    private suspend fun handleRequestInternal(request: AppRequested) {
         if (InstallRequestRepository.exists(request.id)) {
             logger.info("Ignoring duplicate request: {}", request.id)
             return
@@ -253,8 +284,7 @@ object AppManager {
             if (AppCommandManager.isValid()) AppCommandManager.indexCommands(request.app.id) else emptyList()
         val commandsAllReadyInUse =
             if (appCommands.isEmpty()) emptyMap()
-            else AppCommandManager.returnCommandOwners(appCommands.map { it.name })
-                .filter { it.value != request.app.id }
+            else AppCommandManager.findCommandConflicts(request.app.id, appCommands.map { it.name })
 
         // the app request has a domain field, but I didn't figure out what it does, because it seems always empty,
         // so I log if it is not empty to figure out what it does
@@ -297,7 +327,9 @@ object AppManager {
         InstallRequestRepository.saveRequest(request, verificationInfo.isVerified, verificationInfo.altOwner, decision, reviewTs, stateId)
 
         if (decision.status == RequestStatus.APPROVED && decision.reason != RequestDecisionReason.SLACK_AUTOMATION) {
-            SlackManager.approveApp(request.app.id, request.team?.id, request.enterprise?.id, request.id)
+            if (!SlackManager.approveApp(request.app.id, request.team?.id, request.enterprise?.id, request.id)) {
+                logger.error("Slack did not accept the automatic approval of request ${request.id} (${request.app.id})")
+            }
         }
 
         SlackWorkflowService.sendDecisionDm(

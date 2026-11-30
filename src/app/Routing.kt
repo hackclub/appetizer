@@ -74,6 +74,34 @@ fun Application.configureRouting() {
     }
 }
 
+private fun parseJsonObject(rawBody: String): JsonObject? = try {
+    SharedData.json.parseToJsonElement(rawBody) as? JsonObject
+} catch (_: Exception) {
+    null
+}
+
+private fun isUrlVerification(rawBody: String, contentType: ContentType): Boolean {
+    if (contentType.match(ContentType.Application.FormUrlEncoded)) return false
+    return parseJsonObject(rawBody)?.get("type")?.jsonPrimitive?.contentOrNull == "url_verification"
+}
+
+private suspend fun respondToUrlVerification(call: ApplicationCall, rawBody: String) {
+    // url verification, just respond with the challenge
+    val challenge = parseJsonObject(rawBody)?.get("challenge")?.jsonPrimitive?.contentOrNull
+
+    if (challenge.isNullOrBlank()) {
+        logger.warn("Received url verification event, without challenge")
+        call.respond(HttpStatusCode.BadRequest, "Missing Slack challenge")
+    } else {
+        logger.info("Received slack url verification challenge")
+        call.respond(
+            buildJsonObject {
+                put("challenge", challenge)
+            }
+        )
+    }
+}
+
 private suspend fun handleSlackEndpoint(
     call: ApplicationCall,
     scope: CoroutineScope,
@@ -82,6 +110,18 @@ private suspend fun handleSlackEndpoint(
     // we need the raw body for the slack verifications
     val rawBody = call.receiveText()
     val contentType = call.request.contentType()
+
+    if (signingSecret.isBlank()) {
+        // without a signing secret we only answer the url verification challenge (needed for the initial setup in
+        // ONLY_SERVER mode), every other request is rejected because we can not prove it comes from slack
+        if (isUrlVerification(rawBody, contentType)) {
+            respondToUrlVerification(call, rawBody)
+        } else {
+            logger.error("Rejected Slack request: no signing secret is configured, so the request can not be verified")
+            call.respond(HttpStatusCode.Unauthorized, "Signing secret not configured")
+        }
+        return
+    }
 
     if (!SlackRequestVerifier.verify(call.request, rawBody, signingSecret)) {
         // well, it was not slack
@@ -185,22 +225,7 @@ private suspend fun handleSlackEndpoint(
     }
 
     when (body["type"]?.jsonPrimitive?.contentOrNull) {
-        "url_verification" -> {
-            // url verification, just respond with the challenge
-            val challenge = body["challenge"]?.jsonPrimitive?.contentOrNull
-
-            if (challenge.isNullOrBlank()) {
-                logger.warn("Received url verification event, without challenge")
-                call.respond(HttpStatusCode.BadRequest, "Missing Slack challenge")
-            } else {
-                logger.info("Received slack challenge $challenge")
-                call.respond(
-                    buildJsonObject {
-                        put("challenge", challenge)
-                    }
-                )
-            }
-        }
+        "url_verification" -> respondToUrlVerification(call, rawBody)
 
         "event_callback" -> {
             // events (app_requested or app_home_opened)

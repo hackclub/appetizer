@@ -4,10 +4,14 @@ import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.db.AppCommandsTable
 import com.fantamomo.slack.approver.model.SlashCommand
+import io.ktor.client.plugins.websocket.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.utils.io.*
+import io.ktor.websocket.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.associate
 import kotlinx.coroutines.flow.firstOrNull
@@ -21,23 +25,32 @@ import kotlinx.serialization.json.io.decodeFromSource
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.r2dbc.upsert
 import org.jetbrains.exposed.v1.r2dbc.batchUpsert
 import org.jetbrains.exposed.v1.r2dbc.select
 import org.jetbrains.exposed.v1.r2dbc.selectAll
 import org.jetbrains.exposed.v1.r2dbc.update
 import org.slf4j.LoggerFactory
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 object AppCommandManager {
     private val logger = LoggerFactory.getLogger(AppCommandManager::class.java)
 
     private const val CORE = "CORE"
+    private const val CLIENT_WEBSOCKET_URL = "wss://wss-primary.slack.com/"
 
     @Serializable
     private data class Response(
         val ok: Boolean,
         val commands: List<ResponseCommand>? = null,
-        val error: String? = null
+        val error: String? = null,
+        // when slack created this (cached) snapshot, in seconds
+        val cache_ts: JsonElement? = null
     )
 
     @Suppress("PropertyName")
@@ -68,7 +81,8 @@ object AppCommandManager {
                 // but App Z was the last installation and every execution of X goes to Z
                 // you even can see that if you install two apps with the same command,
                 // Slack will still show the first app in the command completion
-                // how to fix it: i don't know, until that there may are false positives
+                // the fix: listenForCommandChanges (the 'commands_changed' events name the real owner) and the ownership
+                // from those events is trusted over this snapshot (see CommandOwnership)
                 val response = SharedData.httpClient.get("https://slack.com/api/client.appCommands") {
                     parameter("token", Config.SLACK_CLIENT_TOKEN)
                     if (SharedData.rawDCookie) {
@@ -90,7 +104,12 @@ object AppCommandManager {
                     if (commands == null) {
                         logger.error("Slack returned no commands field; skipping synchronization")
                     } else {
-                        syncCommands(commands)
+                        val snapshotTime = decodedResponse.cache_ts
+                            ?.let { it as? JsonPrimitive }
+                            ?.contentOrNull
+                            ?.toDoubleOrNull()
+                            ?.let { Instant.fromEpochMilliseconds((it * 1000).toLong()) }
+                        syncCommands(commands, snapshotTime)
                     }
                 }
             } catch (e: Exception) {
@@ -100,7 +119,7 @@ object AppCommandManager {
         }
     }
 
-    private suspend fun syncCommands(commands: List<ResponseCommand>) {
+    private suspend fun syncCommands(commands: List<ResponseCommand>, snapshotTime: Instant?) {
         var ignoredCommands = 0
 
         val normalizedCommands = commands.mapNotNull { command ->
@@ -147,34 +166,185 @@ object AppCommandManager {
             logger.error("Invalid command snapshot; skipping synchronization")
             return
         }
-        val activeCommandNames: Set<String> = normalizedCommands.mapTo(mutableSetOf()) { it.name }
+        val snapshot: Map<String, List<String>> = normalizedCommands
+            .groupBy({ CommandOwnership.normalize(it.name) }, { it.app ?: CORE })
+
+        val duplicated = snapshot.count { it.value.distinct().size > 1 }
+        if (duplicated > 0) logger.info("The command snapshot lists $duplicated commands for more than one app")
 
         DatabaseManager.transaction {
-            val currentlyActiveCommands =
-                AppCommandsTable.select(AppCommandsTable.command)
-                    .where { AppCommandsTable.active eq true }
-                    .map { it[AppCommandsTable.command] }
-                    .toSet()
+            val rows = AppCommandsTable.selectAll().map { it.toOwnerRow() }.toList()
+            val plan = CommandOwnership.reconcileSnapshot(rows, snapshot, snapshotTime)
+            val now = Clock.System.now()
 
-            val commandsToDeactivate = currentlyActiveCommands - activeCommandNames
-            if (commandsToDeactivate.isNotEmpty()) {
+            if (plan.removed.isNotEmpty()) {
                 AppCommandsTable.update({
-                    (AppCommandsTable.command inList commandsToDeactivate) and (AppCommandsTable.active eq true)
+                    (AppCommandsTable.command inList plan.removed) and (AppCommandsTable.active eq true)
                 }) {
                     it[active] = false
+                    it[updatedAt] = now
                 }
-                logger.info("Deactivated ${commandsToDeactivate.size} commands")
+                logger.info("Deactivated ${plan.removed.size} commands")
             }
-            AppCommandsTable.batchUpsert(
-                normalizedCommands,
-                shouldReturnGeneratedValues = false
-            ) {
-                this[AppCommandsTable.command] = it.name
-                this[AppCommandsTable.app] = it.app ?: CORE
-                this[AppCommandsTable.active] = true
+
+            val currentOwners = rows.filter { it.active }.groupBy { CommandOwnership.normalize(it.command) }
+            var changed = 0
+            for ((command, owner) in plan.owners) {
+                val activeRows = currentOwners[command].orEmpty()
+                // already exactly the planned owner, nothing to do
+                if (activeRows.size == 1 && activeRows[0].app == owner && activeRows[0].command == command) continue
+                changed++
+
+                // only one active owner per command
+                AppCommandsTable.update({
+                    (AppCommandsTable.command eq command) and (AppCommandsTable.app neq owner) and (AppCommandsTable.active eq true)
+                }) {
+                    it[active] = false
+                    it[updatedAt] = now
+                }
+                val ownerRow = activeRows.find { it.app == owner }
+                AppCommandsTable.upsert {
+                    it[AppCommandsTable.command] = command
+                    it[app] = owner
+                    it[active] = true
+                    // an event ownership stays an event ownership
+                    it[ownerSource] = (ownerRow?.source ?: CommandOwnerSource.SNAPSHOT).value
+                    it[updatedAt] = ownerRow?.updatedAt ?: now
+                }
             }
-            logger.info("Synchronized ${normalizedCommands.size} active commands")
+            logger.info("Synchronized ${plan.owners.size} active commands ($changed changed)")
         }
+    }
+
+    private fun ResultRow.toOwnerRow() = CommandOwnerRow(
+        command = this[AppCommandsTable.command],
+        app = this[AppCommandsTable.app],
+        active = this[AppCommandsTable.active],
+        source = CommandOwnerSource.of(this[AppCommandsTable.ownerSource]),
+        updatedAt = this[AppCommandsTable.updatedAt],
+    )
+
+    // listens on the client websocket for 'commands_changed', which tells us who really owns a command now.
+    // This is the approach of https://github.com/iauu/kasu (src/handlers/slash_cmd_event.rs)
+    suspend fun listenForCommandChanges() {
+        requireValid()
+        var reconnectUrl: String? = null
+        var failures = 0
+        while (true) {
+            val url = reconnectUrl ?: "$CLIENT_WEBSOCKET_URL?token=${Config.SLACK_CLIENT_TOKEN.encodeURLParameter()}"
+            reconnectUrl = null
+            try {
+                SharedData.httpClient.webSocket(url, request = {
+                    if (SharedData.rawDCookie) {
+                        header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
+                    } else {
+                        cookie("d", Config.SLACK_SESSION_COOKIE)
+                    }
+                }) {
+                    logger.info("Connected to the Slack client websocket, listening for command changes")
+                    failures = 0
+                    val pinger = launch {
+                        var id = 0
+                        while (true) {
+                            delay(30.seconds)
+                            send(Frame.Text("""{"type":"ping","id":${++id}}"""))
+                        }
+                    }
+                    try {
+                        for (frame in incoming) {
+                            if (frame !is Frame.Text) continue
+                            val event = try {
+                                SharedData.json.parseToJsonElement(frame.readText()) as? JsonObject
+                            } catch (_: Exception) {
+                                null
+                            } ?: continue
+
+                            when (event["type"]?.jsonPrimitive?.contentOrNull) {
+                                "reconnect_url" -> reconnectUrl = event["url"]?.jsonPrimitive?.contentOrNull
+                                "commands_changed" -> try {
+                                    handleCommandsChanged(event)
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    logger.error("Failed to handle commands_changed event", e)
+                                }
+
+                                "goodbye" -> break
+                            }
+                        }
+                    } finally {
+                        pinger.cancel()
+                    }
+                }
+                logger.warn("The Slack client websocket was closed, reconnecting")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures++
+                // the url contains the token, so never log the message as it is
+                logger.warn(
+                    "Slack client websocket failed ($failures): ${e::class.simpleName}: ${
+                        e.message?.replace(Config.SLACK_CLIENT_TOKEN, "<token>")
+                    }"
+                )
+            }
+            // a failed reconnect url is never used again (it is reset above)
+            delay((1L shl failures.coerceAtMost(8)).seconds.coerceAtMost(5.minutes))
+        }
+    }
+
+    internal data class CommandChange(val command: String, val app: String)
+
+    // parses a 'commands_changed' event, only app commands are relevant
+    internal fun parseCommandsChanged(event: JsonObject): Pair<List<CommandChange>, List<CommandChange>> {
+        fun JsonElement?.changes() = (this as? JsonArray).orEmpty().mapNotNull { element ->
+            val entry = element as? JsonObject ?: return@mapNotNull null
+            val type = entry["type"]?.jsonPrimitive?.contentOrNull
+            if (type != null && type != "app") return@mapNotNull null
+            val name = entry["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith('/') }
+                ?: return@mapNotNull null
+            val app = entry["app"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith('A') }
+                ?: return@mapNotNull null
+            CommandChange(CommandOwnership.normalize(name), app)
+        }
+        return event["commands_updated"].changes() to event["commands_removed"].changes()
+    }
+
+    private suspend fun handleCommandsChanged(event: JsonObject) {
+        val (updated, removed) = parseCommandsChanged(event)
+        if (updated.isEmpty() && removed.isEmpty()) return
+        val now = Clock.System.now()
+
+        DatabaseManager.transaction {
+            for ((command, app) in updated) {
+                // the app which registered it last owns it, every other app loses it
+                AppCommandsTable.update({
+                    (AppCommandsTable.command eq command) and (AppCommandsTable.app neq app) and (AppCommandsTable.active eq true)
+                }) {
+                    it[active] = false
+                    it[updatedAt] = now
+                }
+                AppCommandsTable.upsert {
+                    it[AppCommandsTable.command] = command
+                    it[AppCommandsTable.app] = app
+                    it[active] = true
+                    it[ownerSource] = CommandOwnerSource.EVENT.value
+                    it[updatedAt] = now
+                }
+            }
+            for ((command, app) in removed) {
+                // we don't know who gets it now (if anybody), the next snapshot will tell us
+                AppCommandsTable.update({ (AppCommandsTable.command eq command) and (AppCommandsTable.app eq app) }) {
+                    it[active] = false
+                    it[ownerSource] = CommandOwnerSource.EVENT.value
+                    it[updatedAt] = now
+                }
+            }
+        }
+        logger.info(
+            "Command changes from Slack: updated ${updated.joinToString { "${it.command} (${it.app})" }}; " +
+                    "removed ${removed.joinToString { "${it.command} (${it.app})" }}"
+        )
     }
 
     suspend fun getCommands(appId: String): List<SlashCommand> {
@@ -282,13 +452,14 @@ object AppCommandManager {
         try {
             DatabaseManager.transaction {
                 AppCommandsTable.batchUpsert(
-                    commands,
-                    onUpdateExclude = listOf(AppCommandsTable.active),
+                    commands.distinctBy { CommandOwnership.normalize(it.name) },
+                    onUpdateExclude = listOf(AppCommandsTable.active, AppCommandsTable.ownerSource, AppCommandsTable.updatedAt),
                     shouldReturnGeneratedValues = false
                 ) {
-                    this[AppCommandsTable.command] = it.name
+                    this[AppCommandsTable.command] = CommandOwnership.normalize(it.name)
                     this[AppCommandsTable.app] = appId
                     this[AppCommandsTable.active] = false
+                    this[AppCommandsTable.ownerSource] = CommandOwnerSource.INDEX.value
                 }
             }
         } catch (e: Exception) {
@@ -297,38 +468,31 @@ object AppCommandManager {
         return commands
     }
 
-    suspend fun isCommandFree(command: String): Boolean {
+    private suspend fun activeRows(commands: Collection<String>): List<CommandOwnerRow> {
+        val normalized = commands.map { CommandOwnership.normalize(it) }.distinct()
+        if (normalized.isEmpty()) return emptyList()
         return DatabaseManager.transaction {
             AppCommandsTable.selectAll()
-                .where { (AppCommandsTable.command eq command) and (AppCommandsTable.active eq true) }
-                .empty()
+                .where { (AppCommandsTable.command inList normalized) and (AppCommandsTable.active eq true) }
+                .map { it.toOwnerRow() }
+                .toList()
         }
     }
 
-    suspend fun commandOwnedBy(command: String): String? {
-        return DatabaseManager.transaction {
-            AppCommandsTable.select(AppCommandsTable.app)
-                .where { (AppCommandsTable.command eq command) and (AppCommandsTable.active eq true) }
-                .map { it[AppCommandsTable.app] }
-                .firstOrNull()
-        }
-    }
+    suspend fun isCommandFree(command: String): Boolean = activeRows(listOf(command)).isEmpty()
 
-    suspend fun areCommandFree(commands: List<String>): Boolean {
-        return DatabaseManager.transaction {
-            AppCommandsTable.selectAll()
-                .where { AppCommandsTable.command inList commands and (AppCommandsTable.active eq true) }
-                .empty()
-        }
-    }
+    suspend fun commandOwnedBy(command: String): String? =
+        CommandOwnership.owners(activeRows(listOf(command))).values.firstOrNull()
 
-    suspend fun returnCommandOwners(commands: List<String>): Map<String, String> {
-        return DatabaseManager.transaction {
-            AppCommandsTable.select(AppCommandsTable.command, AppCommandsTable.app)
-                .where { AppCommandsTable.command inList commands and (AppCommandsTable.active eq true) }
-                .associate { it[AppCommandsTable.command] to it[AppCommandsTable.app] }
-        }
-    }
+    suspend fun areCommandFree(commands: List<String>): Boolean = activeRows(commands).isEmpty()
+
+    // command -> the app which currently owns it (exactly one per command)
+    suspend fun returnCommandOwners(commands: List<String>): Map<String, String> =
+        CommandOwnership.owners(activeRows(commands))
+
+    // the commands of the app which are owned by another app (or slack itself)
+    suspend fun findCommandConflicts(appId: String, commands: List<String>): Map<String, String> =
+        CommandOwnership.conflicts(appId, commands, activeRows(commands))
 
     private inline fun <T> List<T>.firstNotEmpty(
         selector: (T) -> String

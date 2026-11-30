@@ -21,8 +21,9 @@ object SlackRequestVerifier {
         rawBody: String,
         signingSecret: String
     ): Boolean {
-        // no signing secret -> allow
-        if (signingSecret == "") return true
+        // no signing secret -> we can not verify anything, so we reject the request (fail closed).
+        // Otherwise anyone who can reach the server could forge interactions (e.g. approve buttons) for any user id.
+        if (signingSecret.isBlank()) return false
         val timestamp = call.headers["X-Slack-Request-Timestamp"] ?: return false // when slack send there request
         val slackSignature = call.headers["X-Slack-Signature"] ?: return false // the signature of the request
         val timestampLong = timestamp.toLongOrNull() ?: return false

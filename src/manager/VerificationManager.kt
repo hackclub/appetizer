@@ -5,6 +5,7 @@ import com.fantamomo.slack.approver.data.Constants.MARKETPLACE_URL
 import com.fantamomo.slack.approver.data.RateLimits
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.db.CachedVerificationStatusTable
+import com.fantamomo.slack.approver.db.InstallRequestTable
 import com.fantamomo.slack.approver.decision.DecisionContext
 import com.fantamomo.slack.approver.decision.DecisionEngine
 import com.fantamomo.slack.approver.model.*
@@ -21,8 +22,13 @@ import kotlinx.coroutines.flow.singleOrNull
 import kotlinx.coroutines.flow.toList
 import kotlinx.serialization.json.*
 import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inSubQuery
+import org.jetbrains.exposed.v1.core.less
+import org.jetbrains.exposed.v1.core.neq
 import org.jetbrains.exposed.v1.r2dbc.select
+import org.jetbrains.exposed.v1.r2dbc.update
 import org.jetbrains.exposed.v1.r2dbc.upsert
 import org.slf4j.LoggerFactory
 import java.net.ConnectException
@@ -30,6 +36,7 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
@@ -61,10 +68,21 @@ object VerificationManager {
                 val status = checkVerificationStatus(user)
                 if (status.verified) {
                     handleUserBecameVerified(user)
+                    notifyVerificationRestored(user, status)
                 }
                 // apparently https://auth.hackclub.com/api/external/check does not have RATE-LIMITING???
                 // so we still delay
                 delay(1.seconds)
+            }
+
+            // a verified status was never checked again, so a revoked verification stayed verified forever.
+            // Users with approved apps are re-checked regularly, so we notice if they lose their verification
+            try {
+                recheckVerifiedUsersWithApprovedApps()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.error("Failed to re-check verified users", e)
             }
             delay(5.minutes)
         }
@@ -151,8 +169,7 @@ object VerificationManager {
                 if (AppCommandManager.isValid()) AppCommandManager.indexCommands(record.appId) else emptyList()
             val commandsAllReadyInUse =
                 if (appCommands.isEmpty()) emptyMap()
-                else AppCommandManager.returnCommandOwners(appCommands.map { it.name })
-                    .filter { it.value != record.appId }
+                else AppCommandManager.findCommandConflicts(record.appId, appCommands.map { it.name })
 
             val decision = DecisionEngine.evaluate(
                 DecisionContext(
@@ -172,8 +189,10 @@ object VerificationManager {
             )
 
             if (decision.status == RequestStatus.APPROVED) {
-                val newStateId = InstallRequestRepository.updateResolution(
+                // only if nobody changed the request in the meantime (e.g. a team member denied it)
+                val newStateId = InstallRequestRepository.updateResolutionIfState(
                     requestId = record.requestId,
+                    expectedStateId = record.stateId,
                     newStatus = RequestStatus.APPROVED,
                     resolution = RequestDecision.APPROVED,
                     resolvedBy = "BOT",
@@ -181,14 +200,20 @@ object VerificationManager {
                     actorType = "BOT",
                     action = "AUTO_APPROVE_VERIFIED",
                     reason = RequestDecisionReason.USER_VERIFIED
-                )
+                ) ?: run {
+                    logger.info("Request ${record.requestId} was changed in the meantime, skipping the automatic approval")
+                    continue
+                }
 
-                SlackManager.approveApp(
-                    record.appId,
-                    record.teamId,
-                    record.enterpriseId.takeIf { record.teamId == null },
-                    record.requestId
-                )
+                if (!SlackManager.approveApp(
+                        record.appId,
+                        record.teamId,
+                        record.enterpriseId.takeIf { record.teamId == null },
+                        record.requestId
+                    )
+                ) {
+                    logger.error("Slack did not accept the automatic approval of request ${record.requestId} (${record.appId})")
+                }
 
                 SlackWorkflowService.updateReviewMessage(
                     record = record.copy(stateId = newStateId),
@@ -238,15 +263,19 @@ object VerificationManager {
                     else -> "Moved to manual review after user account verification"
                 }
 
-                val stateId = InstallRequestRepository.updateStatus(
+                val stateId = InstallRequestRepository.updateStatusIfState(
                     requestId = record.requestId,
+                    expectedStateId = record.stateId,
                     newStatus = RequestStatus.PENDING_REVIEW,
                     actorId = null,
                     actorType = "BOT",
                     action = "STATUS_UPDATE_VERIFIED",
                     reason = decision.reason,
                     message = statusMessage
-                )
+                ) ?: run {
+                    logger.info("Request ${record.requestId} was changed in the meantime, skipping the status update")
+                    continue
+                }
 
                 SlackWorkflowService.updateReviewMessage(
                     record = record.copy(stateId = stateId),
@@ -268,6 +297,206 @@ object VerificationManager {
             }
         }
     }
+
+    // how long a verified status is trusted before it is checked again
+    private val RECHECK_VERIFIED_AFTER = 1.days
+
+    // how many verified users are re-checked per round (every 5 minutes)
+    private const val RECHECK_BATCH_SIZE = 25
+
+    private const val ACTION_VERIFICATION_REVOKED = "VERIFICATION_REVOKED"
+    private const val ACTION_VERIFICATION_RESTORED = "VERIFICATION_RESTORED"
+
+    // the new status of a user who was verified (previous), or null if it can not be decided (a check failed), then
+    // the previous status is kept. Pure, so it can be tested.
+    internal fun evaluateRecheck(
+        previous: VerificationStatus,
+        provider: VerificationStatus?,
+        altCheckingEnabled: Boolean,
+        alt: AltResult?,
+        mainAccountStatus: VerificationStatus?,
+    ): VerificationStatus? {
+        // OVERRIDDEN is set manually for users the provider does not know (it would say not_found), so it stays
+        if (previous == VerificationStatus.OVERRIDDEN) return VerificationStatus.OVERRIDDEN
+        if (provider == null) return null
+        if (provider.verified) return provider
+        if (!altCheckingEnabled) {
+            // we can not confirm the alt account anymore (an admin disabled it), so we don't revoke it either
+            return if (previous == VerificationStatus.ALT) null else provider
+        }
+        if (alt == null) return null
+        if (!alt.isAlt || alt.mainAccount == null) return provider
+        if (mainAccountStatus == null) return null
+        return if (mainAccountStatus.verified) VerificationStatus.ALT else provider
+    }
+
+    private suspend fun recheckVerifiedUsersWithApprovedApps() {
+        val due = Clock.System.now() - RECHECK_VERIFIED_AFTER
+        val users = DatabaseManager.transaction {
+            CachedVerificationStatusTable.select(
+                CachedVerificationStatusTable.userId,
+                CachedVerificationStatusTable.verificationStatus
+            )
+                .where {
+                    (CachedVerificationStatusTable.verified eq true) and
+                            // manual overrides are never re-checked
+                            (CachedVerificationStatusTable.verificationStatus neq VerificationStatus.OVERRIDDEN) and
+                            (CachedVerificationStatusTable.lastChecked less due) and
+                            (CachedVerificationStatusTable.userId inSubQuery InstallRequestTable
+                                .select(InstallRequestTable.userId)
+                                .where { InstallRequestTable.status eq RequestStatus.APPROVED })
+                }
+                .orderBy(CachedVerificationStatusTable.lastChecked, SortOrder.ASC)
+                .limit(RECHECK_BATCH_SIZE)
+                .map { it[CachedVerificationStatusTable.userId] to it[CachedVerificationStatusTable.verificationStatus] }
+                .toList()
+        }
+        if (users.isEmpty()) return
+        logger.info("Re-checking the verification of ${users.size} verified users with approved apps")
+        for ((userId, previous) in users) {
+            recheckVerifiedUser(userId, previous)
+            delay(1.seconds)
+        }
+    }
+
+    // checks a (previously) verified user again, stores the result and handles a lost verification.
+    // Returns the new status, or null if it could not be checked (the previous status stays)
+    private suspend fun recheckVerifiedUser(userId: String, previous: VerificationStatus): VerificationStatus? {
+        if (previous == VerificationStatus.OVERRIDDEN) return previous
+        val previousMainAccount = if (previous == VerificationStatus.ALT) getAltOwnerFromDatabase(userId) else null
+        val altEnabled = altCheckingEnabled()
+
+        val provider = fetchProviderStatus(userId)
+        val alt = if (provider != null && !provider.verified && altEnabled) fetchAlt(userId) else null
+        val mainAccountStatus = alt?.mainAccount?.takeIf { alt.isAlt && it != userId }?.let { fetchProviderStatus(it) }
+
+        val status = evaluateRecheck(previous, provider, altEnabled, alt, mainAccountStatus)
+        val now = Clock.System.now()
+
+        if (status == null) {
+            // try again in an hour, instead of on every round
+            logger.warn("Could not re-check the verification of $userId, keeping $previous")
+            DatabaseManager.transaction {
+                CachedVerificationStatusTable.update({ CachedVerificationStatusTable.userId eq userId }) {
+                    it[lastChecked] = now - RECHECK_VERIFIED_AFTER + 1.hours
+                }
+            }
+            return null
+        }
+
+        val mainAccount = if (status == VerificationStatus.ALT) alt?.mainAccount else null
+        DatabaseManager.transaction {
+            CachedVerificationStatusTable.upsert(
+                CachedVerificationStatusTable.userId,
+                where = { CachedVerificationStatusTable.userId eq userId }
+            ) {
+                it[CachedVerificationStatusTable.userId] = userId
+                it[CachedVerificationStatusTable.verificationStatus] = status
+                it[CachedVerificationStatusTable.verified] = status.verified
+                it[CachedVerificationStatusTable.mainAccount] = mainAccount
+                it[CachedVerificationStatusTable.lastChecked] = now
+            }
+        }
+        cache.put(userId, status, cacheDuration(status))
+
+        if (!status.verified) {
+            logger.warn("User $userId lost the verification ($previous -> $status)")
+            try {
+                handleUserLostVerification(userId, previous, previousMainAccount, status)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.error("Failed to handle the lost verification of $userId", e)
+            }
+        } else if (previous != status || previousMainAccount != mainAccount) {
+            logger.info("Verification of $userId changed ($previous -> $status), still verified")
+        }
+        return status
+    }
+
+    private fun describeStatus(status: VerificationStatus, mainAccount: String?): String =
+        if (status == VerificationStatus.ALT && mainAccount != null) "alt account of <@$mainAccount>"
+        else "`${status.value}`"
+
+    // the user was verified and is not anymore, every app approved for them is reported in its review thread (once).
+    // Nothing is uninstalled automatically: the app may be used by others, so the team decides (Restrict / Undo)
+    private suspend fun handleUserLostVerification(
+        userId: String,
+        previous: VerificationStatus,
+        previousMainAccount: String?,
+        status: VerificationStatus,
+    ) {
+        // one report per app (in the thread of its most recent approved request), not one per request
+        val approved = InstallRequestRepository.findApprovedRequestsForUser(userId).distinctBy { it.appId }
+        val reported = mutableListOf<InstallRequestRecord>()
+
+        for (record in approved) {
+            val last = InstallRequestRepository.latestHistoryAction(
+                record.requestId,
+                listOf(ACTION_VERIFICATION_REVOKED, ACTION_VERIFICATION_RESTORED)
+            )
+            // already reported, and not restored in the meantime
+            if (last == ACTION_VERIFICATION_REVOKED) continue
+
+            val approvedAutomatically = record.resolvedBy == null || record.resolvedBy == "BOT"
+            val message = "Requester is no longer verified (${describeStatus(previous, previousMainAccount)} -> `${status.value}`)"
+            InstallRequestRepository.addHistoryNote(
+                record, "BOT", ACTION_VERIFICATION_REVOKED, RequestDecisionReason.USER_UNVERIFIED, message
+            )
+            reported += record
+
+            val ts = record.reviewMessageTs ?: continue
+            val text = buildString {
+                append(":warning: <@$userId> is no longer verified (was ${describeStatus(previous, previousMainAccount)}, now `${status.value}`).")
+                if (approvedAutomatically) {
+                    append(" This app was approved automatically while the user was verified.")
+                    append(" It stays installed: please check whether it should, and use *Restrict* or *Undo* on the request above if not.")
+                } else {
+                    append(" This app was approved manually by <@${record.resolvedBy}>, so it stays installed.")
+                }
+            }
+            SlackWorkflowService.postReviewThreadUpdate(record.reviewChannelId ?: Config.SLACK_CHANNEL_REVIEW, ts, null, text)
+        }
+
+        if (reported.isNotEmpty()) {
+            SlackManager.sendTextMessage(
+                Config.SLACK_CHANNEL_LOG,
+                ":warning: <@$userId> is no longer verified (now `${status.value}`). ${reported.size} approved " +
+                        "app${if (reported.size == 1) "" else "s"} of this user should be checked: " +
+                        reported.joinToString(", ") { appLink(it) }
+            )
+        }
+    }
+
+    // the user is verified again, the review threads where we reported the lost verification get an update
+    private suspend fun notifyVerificationRestored(userId: String, status: VerificationStatus) {
+        try {
+            for (record in InstallRequestRepository.findApprovedRequestsForUser(userId).distinctBy { it.appId }) {
+                val last = InstallRequestRepository.latestHistoryAction(
+                    record.requestId,
+                    listOf(ACTION_VERIFICATION_REVOKED, ACTION_VERIFICATION_RESTORED)
+                )
+                if (last != ACTION_VERIFICATION_REVOKED) continue
+                InstallRequestRepository.addHistoryNote(
+                    record, "BOT", ACTION_VERIFICATION_RESTORED, RequestDecisionReason.USER_VERIFIED,
+                    "Requester is verified again (`${status.value}`)"
+                )
+                record.reviewMessageTs?.let { ts ->
+                    SlackWorkflowService.postReviewThreadUpdate(
+                        record.reviewChannelId ?: Config.SLACK_CHANNEL_REVIEW, ts, null,
+                        ":white_check_mark: <@$userId> is verified again (`${status.value}`)."
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error("Failed to report the restored verification of $userId", e)
+        }
+    }
+
+    private fun appLink(record: InstallRequestRecord): String =
+        if (record.appId.startsWith('A')) "<$MARKETPLACE_URL${record.appId}|${record.appName}>" else "`${record.appName}`"
 
     fun isVerifiedCached(userId: String): Boolean {
         return cache[userId]?.verified == true
@@ -333,7 +562,13 @@ object VerificationManager {
             }
             if (databaseValue != null) {
                 val (status, lastChecked) = databaseValue
-                if (status.verified) return status
+                if (status.verified) {
+                    // a manual override is never checked again (the provider does not know about it)
+                    if (status == VerificationStatus.OVERRIDDEN) return status
+                    // a verified status does not stay valid forever, but a failed check must not take it away
+                    if (Clock.System.now() < lastChecked + RECHECK_VERIFIED_AFTER) return status
+                    return recheckVerifiedUser(userId, status) ?: status
+                }
                 if (!ignoreCache) {
                     val expiration = lastChecked + cacheDuration(status)
                     if (Clock.System.now() < expiration) return status
@@ -382,8 +617,28 @@ object VerificationManager {
         return provider
     }
 
-    // maybe I overreacted with the try-cache's in the following function
     private suspend fun checkProvider(userId: String): VerificationStatus {
+        val status = fetchProviderStatus(userId) ?: return VerificationStatus.NOT_FOUND
+        DatabaseManager.transaction {
+            CachedVerificationStatusTable.upsert(
+                CachedVerificationStatusTable.userId,
+                where = { CachedVerificationStatusTable.userId eq userId }
+            ) {
+                it[CachedVerificationStatusTable.userId] = userId
+                it[CachedVerificationStatusTable.verificationStatus] = status
+                it[CachedVerificationStatusTable.verified] = status.verified
+                // the provider never says "alt", if it is still an alt, it is written again by checkVerificationStatus
+                it[CachedVerificationStatusTable.mainAccount] = null
+                it[CachedVerificationStatusTable.lastChecked] = Clock.System.now()
+            }
+        }
+        return status
+    }
+
+    // the status from the auth provider, or null if we could not get it (network error, invalid response, ...),
+    // so a failure is never confused with a real status
+    // maybe I overreacted with the try-cache's in the following function
+    private suspend fun fetchProviderStatus(userId: String): VerificationStatus? {
         val response = try {
             RateLimits.AUTH_CHECK.withLimit {
                 SharedData.httpClient.get(AUTH_EXTERNAL_CHECK) {
@@ -393,80 +648,79 @@ object VerificationManager {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger.error("Failed to check verification status for user $userId", e)
-            return VerificationStatus.NOT_FOUND
+            return null
         }
         val text = try {
             response.bodyAsText()
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger.error("Failed to receive body for user $userId", e)
-            return VerificationStatus.NOT_FOUND
+            return null
         }
         val body = try {
             SharedData.json.parseToJsonElement(text)
         } catch (e: Exception) {
             logger.error("Failed to parse JSON for user $userId: $text", e)
-            return VerificationStatus.NOT_FOUND
+            return null
         }
         val result = ((body as? JsonObject)?.get("result") as? JsonPrimitive)?.contentOrNull
         if (result == null) {
             logger.error("Failed to get result for user $userId from $text")
-            return VerificationStatus.NOT_FOUND
+            return null
         }
         val parsedResult = VerificationStatus.entries.find { it.value.equals(result, true) }
         if (parsedResult == null) {
             logger.error("Failed to parse result for user $userId: $result")
-            return VerificationStatus.NOT_FOUND
-        }
-        DatabaseManager.transaction {
-            CachedVerificationStatusTable.upsert(
-                CachedVerificationStatusTable.userId,
-                where = { CachedVerificationStatusTable.userId eq userId }
-            ) {
-                it[CachedVerificationStatusTable.userId] = userId
-                it[CachedVerificationStatusTable.verificationStatus] = parsedResult
-                it[CachedVerificationStatusTable.verified] = parsedResult.verified
-                it[CachedVerificationStatusTable.lastChecked] = Clock.System.now()
-            }
+            return null
         }
         return parsedResult
     }
 
     private suspend fun checkAlt(userId: String): Pair<Boolean, String> {
         if (!altCheckingEnabled()) return false to ""
+        val result = fetchAlt(userId) ?: return false to ""
+        return result.isAlt to (result.mainAccount ?: "")
+    }
+
+    internal data class AltResult(val isAlt: Boolean, val mainAccount: String?)
+
+    // null if we could not find it out (the alt checker is not reachable, invalid response, ...)
+    private suspend fun fetchAlt(userId: String): AltResult? {
+        val notAlt = AltResult(false, null)
         val response = try {
             SharedData.httpClient.get(ALT_CHECK) {
                 parameter("slack_id", userId)
             }
         } catch (_: ConnectException) {
             logger.warn("Failed to connect to $ALT_CHECK")
-            return false to ""
+            return null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.error("Failed to check alt for user $userId: $e")
-            return false to ""
+            return null
         }
+        if (response.status == HttpStatusCode.NotFound) return notAlt
         if (!response.status.isSuccess()) {
 //            logger.warn("Failed to check alt for user $userId: ${response.status.description}")
-            return false to ""
+            return null
         }
         val body = try {
             SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) currentCoroutineContext().ensureActive()
             logger.error("Failed to parse alt check response for user $userId: $e")
-            return false to ""
+            return null
         }
         if ((body["is_alt"] as? JsonPrimitive)?.booleanOrNull != true) {
-            return false to ""
+            return notAlt
         }
         val mainAccount = ((body["object"] as? JsonObject)
             ?.get("parent_slack_id") as? JsonPrimitive)
             ?.contentOrNull
-            ?: return false to ""
+            ?: return null
 
-        return true to mainAccount
+        return AltResult(true, mainAccount)
     }
 
     private fun cacheDuration(status: VerificationStatus): Duration = when (status) {

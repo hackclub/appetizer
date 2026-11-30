@@ -99,6 +99,14 @@ object App {
                 delay(30.seconds)
                 AppCommandManager.start()
             }
+            launch {
+                // the real owners of commands (client.appCommands does not know who takes precedence)
+                AppCommandManager.listenForCommandChanges()
+            }
+            launch {
+                // changes of approved apps that need no new approval request (commands, unfurl domains, ...)
+                AppChangeManager.start()
+            }
         }
 
         launch {
@@ -109,8 +117,8 @@ object App {
         }
 
         if (!Config.SOCKET_MODE && Config.SIGNING_SECRET.isBlank()) {
-            logger.warn("Socket Mode is disabled and no signing secret is provided")
-            logger.warn("We are unable to verify requests from Slack, please provide a signing secret")
+            logger.error("Socket Mode is disabled and no signing secret is provided")
+            logger.error("We are unable to verify requests from Slack, so all requests (except the url verification) will be rejected. Please provide a signing secret")
         }
 
         if (!Config.SOCKET_MODE) {
