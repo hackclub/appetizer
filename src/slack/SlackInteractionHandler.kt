@@ -128,6 +128,7 @@ object SlackInteractionHandler {
                 "user_check_verification" -> handleUserCheckVerification(userId, value)
                 "user_request_review" -> handleUserRequestReview(userId, value)
                 "user_withdraw_request" -> handleUserWithdrawRequest(userId, value)
+                "user_skip_optional_scopes" -> handleUserSkipOptionalScopes(userId, value)
                 "home_team" -> SlackWorkflowService.setHomeView(
                     userId,
                     SlackWorkflowService.HomeView.TEAM,
@@ -200,32 +201,31 @@ object SlackInteractionHandler {
         }
     }
 
-    // triggerId may be null if the action came from a modal, but it does not make any difference because the modal can only be opened from THIS methode if triggerId is NOT null
-    private suspend fun handleReviewApprove(
+    // checks if the user can approve the request, opens an error modal and returns null if not
+    private suspend fun checkCanApprove(
         userId: String,
         requestId: String,
         stateId: String?,
-        triggerId: String,
-        fromModal: Boolean = false
-    ) {
+        triggerId: String
+    ): InstallRequestRecord? {
         if (!InstallRequestRepository.isTeamMemberAuthorized(userId)) {
             logger.warn("User $userId is not authorized to approve request $requestId")
             openUnauthorizedError(triggerId)
-            return
+            return null
         }
 
-        val record = InstallRequestRepository.getRequest(requestId) ?: return
+        val record = InstallRequestRepository.getRequest(requestId) ?: return null
         if (stateId != record.stateId) {
             logger.warn("State ID mismatch for request $requestId of $userId ($stateId != ${record.stateId})")
             openStateMismatchError(triggerId)
-            return
+            return null
         }
 
         // only open requests can be approved (pending review, or automatically denied and overridden)
         if (record.resolution != null || (record.status != RequestStatus.PENDING_REVIEW && record.status != RequestStatus.DENIED)) {
             logger.warn("User $userId tried to approve request $requestId, but it is already resolved (${record.status}/${record.resolution})")
             openAlreadyResolvedError(triggerId)
-            return
+            return null
         }
 
         if (!isAdmin(userId) && InstallRequestRepository.isAppProtected(record.appId)) {
@@ -237,53 +237,94 @@ object SlackInteractionHandler {
                     ":shield: *${record.appName}* is a protected app. Only admins can approve it."
                 )
             )
-            return
+            return null
         }
 
-        if (record.userId == userId && !fromModal) {
-            if (Config.ALLOW_APPROVING_OWN) {
-                val view = SlackWorkflowService.buildAreYouSureModal(
-                    title = "Are you sure?",
-                    callbackId = "request_owner_approve",
-                    message = ":warning: You requested this app. Are you sure you want to approve your own request?",
-                    metadata = stateId?.let { "$requestId:$it" } ?: requestId,
-                )
+        if (record.userId == userId && !Config.ALLOW_APPROVING_OWN) {
+            val teamMemberCount = runCatching { InstallRequestRepository.teamMemberCount() }.getOrNull()
 
-                val opened = SlackManager.openView(triggerId, view)
-                if (opened) {
-                    return
+            val view = SlackWorkflowService.buildInfoModal(
+                title = "Not allowed",
+                message = ":no_entry_sign: Since you submitted this request, another team member will need to approve it." +
+                        when {
+                            teamMemberCount == null -> ""
+                            teamMemberCount == 0L -> "\n\nSeams like there are no tea*m members, that is interesting."
+                            teamMemberCount == 1L -> "\n\nSeams like there is only *one* team member, ... *you*! Well you need another one to approve this request"
+                            teamMemberCount == 2L -> "\n\nSeams like there are only *two* team members, ... you and one other person! Well ask them to approve this request"
+                            teamMemberCount > 2L -> ""
+                            else -> "\n\nSeams like there are *negative (???)* team members, that is interesting."
+                        }
+            )
+
+            val opened = SlackManager.openView(triggerId, view)
+            if (!opened) logger.warn("Failed to open view for request owner approval")
+            return null
+        }
+        return record
+    }
+
+    // the approve button always opens a modal with the requested scopes, in which optional scopes can be deselected
+    private suspend fun handleReviewApprove(
+        userId: String,
+        requestId: String,
+        stateId: String?,
+        triggerId: String
+    ) {
+        val record = checkCanApprove(userId, requestId, stateId, triggerId) ?: return
+
+        val view = SlackWorkflowService.buildApproveModal(
+            record = record,
+            metadata = stateId?.let { "$requestId:$it" } ?: requestId,
+            ownRequest = record.userId == userId
+        )
+        if (!SlackManager.openView(triggerId, view)) {
+            // without the modal we don't know which scopes should be granted, so nothing is approved
+            logger.warn("Could not open the approve modal for request $requestId of $userId")
+        }
+    }
+
+    // the approve modal was submitted
+    private suspend fun executeApprove(
+        userId: String,
+        requestId: String,
+        stateId: String?,
+        values: JsonObject?,
+        note: String?,
+        triggerId: String
+    ) {
+        val record = checkCanApprove(userId, requestId, stateId, triggerId) ?: return
+
+        // all optional scopes which are not selected in the modal are left out
+        val selected = values.orEmpty()
+            .filterKeys { it.startsWith(SlackWorkflowService.APPROVE_SCOPES_BLOCK_PREFIX) }
+            .values
+            .flatMap { block ->
+                val element = (block as? JsonObject)?.get(SlackWorkflowService.APPROVE_SCOPES_ACTION_ID) as? JsonObject
+                (element?.get("selected_options") as? JsonArray).orEmpty().mapNotNull { option ->
+                    ((option as? JsonObject)?.get("value") as? JsonPrimitive)?.contentOrNull
+                        ?.let(SlackWorkflowService::parseScopeOptionValue)
                 }
-            } else {
-                val teamMemberCount = runCatching { InstallRequestRepository.teamMemberCount() }.getOrNull()
-
-                val view = SlackWorkflowService.buildInfoModal(
-                    title = "Not allowed",
-                    message = ":no_entry_sign: Since you submitted this request, another team member will need to approve it." +
-                            when {
-                                teamMemberCount == null -> ""
-                                teamMemberCount == 0L -> "\n\nSeams like there are no tea*m members, that is interesting."
-                                teamMemberCount == 1L -> "\n\nSeams like there is only *one* team member, ... *you*! Well you need another one to approve this request"
-                                teamMemberCount == 2L -> "\n\nSeams like there are only *two* team members, ... you and one other person! Well ask them to approve this request"
-                                teamMemberCount > 2L -> ""
-                                else -> "\n\nSeams like there are *negative (???)* team members, that is interesting."
-                            }
-                )
-
-                val opened = SlackManager.openView(triggerId, view)
-                if (!opened) logger.warn("Failed to open view for request owner approval")
-                return
             }
-        }
+            .toSet()
+        val excluded = record.optionalScopes.filterTo(LinkedHashSet()) { it !in selected }
 
-        if (!performApprove(userId, record, null)) {
+        if (!performApprove(userId, record, note?.trim()?.ifBlank { null }, excluded)) {
             openStateMismatchError(triggerId)
         }
     }
 
     // approves the request (database, slack, review message, dm and log), the caller has to check the permissions.
     // Returns false if the request was changed in the meantime (the state id of the record is outdated)
-    internal suspend fun performApprove(userId: String, record: InstallRequestRecord, note: String?): Boolean {
+    // excludedScopes: optional scopes of the request which are not granted
+    internal suspend fun performApprove(
+        userId: String,
+        record: InstallRequestRecord,
+        note: String?,
+        excludedScopes: Set<ScopeIdentity> = emptySet()
+    ): Boolean {
         val requestId = record.requestId
+        // only optional scopes can be left out
+        val excludedScopes = excludedScopes.filterTo(LinkedHashSet()) { it in record.optionalScopes }
         val stateId = InstallRequestRepository.updateResolutionIfState(
             requestId = requestId,
             expectedStateId = record.stateId,
@@ -293,7 +334,8 @@ object SlackInteractionHandler {
             resolutionMessage = note,
             actorType = "ADMIN",
             action = "APPROVE",
-            reason = RequestDecisionReason.MANUAL_OVERRIDE
+            reason = RequestDecisionReason.MANUAL_OVERRIDE,
+            excludedScopes = excludedScopes
         ) ?: run {
             logger.warn("Request $requestId was changed while $userId approved it")
             return false
@@ -303,12 +345,13 @@ object SlackInteractionHandler {
             record.appId,
             record.teamId,
             record.enterpriseId.takeIf { record.teamId == null },
-            record.requestId
+            record.requestId,
+            grantedScopes = if (excludedScopes.isEmpty()) null else record.grantedScopes(excludedScopes)
         )
         if (!slackOk) reportSlackFailure(record, "approval")
 
         SlackWorkflowService.updateReviewMessage(
-            record = record.copy(stateId = stateId),
+            record = record.copy(stateId = stateId, excludedScopes = excludedScopes),
             status = RequestStatus.APPROVED,
             resolution = RequestDecision.APPROVED,
             reason = RequestDecisionReason.MANUAL_OVERRIDE,
@@ -321,7 +364,8 @@ object SlackInteractionHandler {
                 record.reviewChannelId ?: Config.SLACK_CHANNEL_REVIEW,
                 ts,
                 userId,
-                "approved the request.",
+                if (excludedScopes.isEmpty()) "approved the request."
+                else "approved the request without the optional scopes ${SlackWorkflowService.formatScopes(excludedScopes)}.",
                 note
             )
         }
@@ -334,7 +378,8 @@ object SlackInteractionHandler {
             status = RequestStatus.APPROVED,
             reason = null,
             customMessage = note,
-            resolvedBy = userId
+            resolvedBy = userId,
+            excludedScopes = excludedScopes
         )
 
         SlackWorkflowService.logManualTransparencyEvent(
@@ -545,15 +590,11 @@ object SlackInteractionHandler {
         val reason = reasonInput?.get("value")?.jsonPrimitive?.contentOrNull
 
         when (callbackId) {
+            "modal_approve_submit" -> executeApprove(userId, requestId, stateId, values, reason, triggerId)
             "modal_deny_submit" -> executeDeny(userId, requestId, stateId, reason, triggerId)
             "modal_restrict_submit" -> executeRestrict(userId, requestId, stateId, reason, triggerId)
-            "request_owner_approve" -> {
-                if (Config.ALLOW_APPROVING_OWN) {
-                    handleReviewApprove(userId, requestId, stateId, triggerId, fromModal = true)
-                } else {
-                    logger.warn("Received request_owner_approve callback from user $userId, but ALLOW_APPROVING_OWN is false")
-                }
-            }
+            // modals opened before the approve modal existed, the approve modal has the warning for own requests now
+            "request_owner_approve" -> handleReviewApprove(userId, requestId, stateId, triggerId)
 
             "request_undo_sure" -> {
                 handleReviewUndo(userId, requestId, stateId, triggerId, fromModal = true)
@@ -954,6 +995,95 @@ object SlackInteractionHandler {
             appName = record.appName,
             userId = userId,
             action = "WITHDRAW",
+            appId = record.appId
+        )
+    }
+
+    // the requester continues without the optional scopes which need a review, the rest of the request was approved
+    // automatically by the decision engine, so it is approved without them
+    private suspend fun handleUserSkipOptionalScopes(userId: String, requestId: String) {
+        val record = InstallRequestRepository.getRequest(requestId) ?: return
+        if (record.userId != userId) return
+
+        val skipped = record.optionalReviewScopes
+        if (record.status != RequestStatus.PENDING_REVIEW || record.resolution != null || skipped.isEmpty()) {
+            SlackManager.sendDm(userId) {
+                section {
+                    markdownText(":warning: Your installation request for *${record.appName}* can no longer be continued without the optional scopes, it is not waiting for a review (anymore).")
+                }
+            }
+            return
+        }
+
+        // these could have changed since the request was evaluated
+        if (InstallRequestRepository.isAppRestricted(record.appId) || InstallRequestRepository.isAppProtected(record.appId)) {
+            logger.info("User $userId tried to skip the optional scopes of request $requestId, but the app is restricted or protected now")
+            SlackManager.sendDm(userId) {
+                section {
+                    markdownText(":warning: Your installation request for *${record.appName}* can not be approved without a review anymore, please wait for the approval team.")
+                }
+            }
+            return
+        }
+
+        val message = "Continued without the optional scopes ${skipped.joinToString(", ") { "${it.name} (${it.tokenType})" }}"
+        val stateId = InstallRequestRepository.updateResolutionIfState(
+            requestId = requestId,
+            expectedStateId = record.stateId,
+            newStatus = RequestStatus.APPROVED,
+            resolution = RequestDecision.APPROVED,
+            resolvedBy = userId,
+            resolutionMessage = message.take(2000),
+            actorType = "USER",
+            action = "SKIP_OPTIONAL_SCOPES",
+            reason = RequestDecisionReason.OPTIONAL_SCOPES_SKIPPED,
+            excludedScopes = skipped
+        ) ?: run {
+            logger.warn("Request $requestId was changed while $userId skipped its optional scopes")
+            return
+        }
+
+        val slackOk = SlackManager.approveApp(
+            record.appId,
+            record.teamId,
+            record.enterpriseId.takeIf { record.teamId == null },
+            record.requestId,
+            grantedScopes = record.grantedScopes(skipped)
+        )
+        if (!slackOk) reportSlackFailure(record, "approval without the optional scopes")
+
+        SlackWorkflowService.updateReviewMessage(
+            record = record.copy(stateId = stateId, excludedScopes = skipped),
+            status = RequestStatus.APPROVED,
+            resolution = RequestDecision.APPROVED,
+            reason = RequestDecisionReason.OPTIONAL_SCOPES_SKIPPED,
+            resolvedBy = null,
+            resolutionMessage = null
+        )
+
+        record.reviewMessageTs?.let { ts ->
+            SlackWorkflowService.postReviewThreadUpdate(
+                record.reviewChannelId ?: Config.SLACK_CHANNEL_REVIEW,
+                ts,
+                userId,
+                "continued without the optional scopes ${SlackWorkflowService.formatScopes(skipped)}. The rest of the request was approved automatically."
+            )
+        }
+
+        SlackWorkflowService.sendDecisionDm(
+            userId = userId,
+            appName = record.appName,
+            requestId = requestId,
+            appId = record.appId,
+            status = RequestStatus.APPROVED,
+            reason = RequestDecisionReason.OPTIONAL_SCOPES_SKIPPED,
+            excludedScopes = skipped
+        )
+
+        SlackWorkflowService.logUserActionTransparencyEvent(
+            appName = record.appName,
+            userId = userId,
+            action = "SKIP_OPTIONAL_SCOPES",
             appId = record.appId
         )
     }

@@ -122,7 +122,7 @@ object VerificationManager {
                         description = "",
                         isSensitive = false,
                         tokenType = it.tokenType,
-                        isOptional = false,
+                        isOptional = it in record.optionalScopes,
                         isApproved = false
                     )
                 },

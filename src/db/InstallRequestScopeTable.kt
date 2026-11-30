@@ -34,6 +34,15 @@ object InstallRequestScopeTable : Table("install_request_scope") {
     val previousApproved = bool("previous_approved")
         .comment("If the scope was previous approved")
 
+    // the requester can continue without these scopes, the rest of the request is then approved automatically
+    val optionalReview = bool("optional_review")
+        .default(false)
+        .comment("If the scope is optional and (together with the other optional_review scopes) the only reason the request needs a review")
+
+    val excluded = bool("excluded")
+        .default(false)
+        .comment("If the (optional) scope was left out when the request was approved, so it was not granted")
+
     // this is deprecated: TODO remove this when safe
     val restrictionLevel = enumerationByDynamicName<RestrictionLevel>("restriction_level")
         .nullable()

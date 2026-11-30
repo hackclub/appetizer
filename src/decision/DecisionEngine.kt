@@ -26,9 +26,52 @@ import com.fantamomo.slack.approver.model.*
 // 10. If the user is unverified and requests scopes that are not explicitly allowed for unverified users, the request is denied.
 // 11. Otherwise, the request is automatically approved (if a custom user rule allowed an otherwise not allowed scope, this is the reason).
 // 12. If the request would be approved automatically, but the app is protected, it is forwarded for review (only admins can approve it).
+// 13. If the request is forwarded for review, but it would be approved automatically without some of its optional
+//     scopes, these scopes are reported in optionalReviewScopes, so the requester can continue without them.
 object DecisionEngine {
 
     fun evaluate(context: DecisionContext): DecisionResult {
+        val result = evaluateWithProtection(context)
+
+        // 13. the requester may continue without the optional scopes which are the only reason for the review
+        if (result.status == RequestStatus.PENDING_REVIEW) {
+            val optionalReviewScopes = findOptionalReviewScopes(context, result)
+            if (optionalReviewScopes.isNotEmpty()) {
+                return result.copy(optionalReviewScopes = optionalReviewScopes)
+            }
+        }
+        return result
+    }
+
+    // returns the optional scopes without which the request would be approved automatically, or an empty list if
+    // the request would not be approved automatically even without them (or if it has no such optional scopes)
+    private fun findOptionalReviewScopes(context: DecisionContext, initial: DecisionResult): List<ScopeIdentity> {
+        // a protected app can only be approved by an admin, leaving out scopes does not change that
+        if (initial.reason == RequestDecisionReason.PROTECTED_APPLICATION) return emptyList()
+
+        var remaining = context.request.scopes
+        val dropped = mutableListOf<SlackScope>()
+        var result = initial
+        // dropping scopes can lead to a different rule deciding (e.g. a custom user rule review first, then a scope
+        // rule review), so we repeat until the request is no longer forwarded for review
+        while (result.status == RequestStatus.PENDING_REVIEW) {
+            if (result.reason == RequestDecisionReason.PROTECTED_APPLICATION) return emptyList()
+            val relevant = result.relevantRestrictedScopes.mapTo(HashSet()) { it.trim() }
+            val toDrop = remaining.filter { it.isOptional && it.name.trim() in relevant }
+            // at least one scope requiring the review is not optional
+            if (toDrop.isEmpty() || relevant.any { name -> remaining.any { !it.isOptional && it.name.trim() == name } }) {
+                return emptyList()
+            }
+            dropped += toDrop
+            remaining = remaining - toDrop.toSet()
+            result = evaluateWithProtection(context.copy(request = context.request.copy(scopes = remaining)))
+        }
+
+        if (result.status != RequestStatus.APPROVED || result.reason == RequestDecisionReason.SLACK_AUTOMATION) return emptyList()
+        return dropped.map { ScopeIdentity(it.name, it.tokenType) }
+    }
+
+    private fun evaluateWithProtection(context: DecisionContext): DecisionResult {
         val result = evaluateRules(context)
 
         // 12. protected apps can only be approved by admins

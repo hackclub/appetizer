@@ -341,6 +341,7 @@ object AppManager {
             reason = decision.reason,
             relevantScopes = decision.relevantRestrictedScopes,
             relevantCommands = decision.relevantCommands,
+            optionalReviewScopes = decision.optionalReviewScopes,
         )
 
         SlackWorkflowService.logInitialTransparencyEvent(request, decision)

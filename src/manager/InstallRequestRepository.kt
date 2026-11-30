@@ -104,18 +104,7 @@ object InstallRequestRepository {
                     .where { InstallRequestTable.requestId eq requestId }
                     .singleOrNull() ?: return@transaction null
 
-                val scopes = InstallRequestScopeTable.select(
-                    InstallRequestScopeTable.scope,
-                    InstallRequestScopeTable.tokenType
-                )
-                    .where { InstallRequestScopeTable.requestId eq requestId }
-                    .map {
-                        ScopeIdentity(
-                            name = it[InstallRequestScopeTable.scope],
-                            tokenType = it[InstallRequestScopeTable.tokenType]
-                        )
-                    }
-                    .toList()
+                val scopes = loadScopes(listOf(requestId))[requestId].orEmpty()
 
                 mapRowToRecord(row, scopes)
             }
@@ -157,7 +146,8 @@ object InstallRequestRepository {
 
                 for (row in rows) {
                     val reqId = row[InstallRequestTable.requestId]
-                    val scopes = allScopes[reqId].orEmpty()
+                    // scopes which were left out when the request was approved were never granted
+                    val scopes = allScopes[reqId].orEmpty().filter { !it.excluded }.map { it.identity }
 
                     result.add(
                         PreviousRequestRecord(
@@ -349,20 +339,39 @@ object InstallRequestRepository {
         }
     }
 
+    // a scope of a request as it is stored in the database
+    private class StoredScope(
+        val identity: ScopeIdentity,
+        val description: String?,
+        val optional: Boolean,
+        val optionalReview: Boolean,
+        val excluded: Boolean,
+    )
+
     // loads the scopes of all given requests with ONE query, instead of one query per request
-    private suspend fun loadScopes(requestIds: Collection<String>): Map<String, List<ScopeIdentity>> {
+    private suspend fun loadScopes(requestIds: Collection<String>): Map<String, List<StoredScope>> {
         if (requestIds.isEmpty()) return emptyMap()
-        val result = HashMap<String, MutableList<ScopeIdentity>>(requestIds.size)
+        val result = HashMap<String, MutableList<StoredScope>>(requestIds.size)
         InstallRequestScopeTable.select(
             InstallRequestScopeTable.requestId,
             InstallRequestScopeTable.scope,
-            InstallRequestScopeTable.tokenType
+            InstallRequestScopeTable.tokenType,
+            InstallRequestScopeTable.description,
+            InstallRequestScopeTable.optional,
+            InstallRequestScopeTable.optionalReview,
+            InstallRequestScopeTable.excluded
         )
             .where { InstallRequestScopeTable.requestId inList requestIds }
             .collect {
-                result.getOrPut(it[InstallRequestScopeTable.requestId]) { mutableListOf() } += ScopeIdentity(
-                    name = it[InstallRequestScopeTable.scope],
-                    tokenType = it[InstallRequestScopeTable.tokenType]
+                result.getOrPut(it[InstallRequestScopeTable.requestId]) { mutableListOf() } += StoredScope(
+                    identity = ScopeIdentity(
+                        name = it[InstallRequestScopeTable.scope],
+                        tokenType = it[InstallRequestScopeTable.tokenType]
+                    ),
+                    description = it[InstallRequestScopeTable.description],
+                    optional = it[InstallRequestScopeTable.optional],
+                    optionalReview = it[InstallRequestScopeTable.optionalReview],
+                    excluded = it[InstallRequestScopeTable.excluded]
                 )
             }
         return result
@@ -373,7 +382,7 @@ object InstallRequestRepository {
         return map { row -> mapRowToRecord(row, scopes[row[InstallRequestTable.requestId]].orEmpty()) }
     }
 
-    private fun mapRowToRecord(row: ResultRow, scopes: List<ScopeIdentity>): InstallRequestRecord {
+    private fun mapRowToRecord(row: ResultRow, scopes: List<StoredScope>): InstallRequestRecord {
         return try {
             InstallRequestRecord(
                 requestId = row[InstallRequestTable.requestId],
@@ -399,9 +408,13 @@ object InstallRequestRepository {
                 resolution = row[InstallRequestTable.resolution],
                 reviewChannelId = row[InstallRequestTable.reviewMessageChannel],
                 reviewMessageTs = row[InstallRequestTable.reviewMessageTs],
-                scopes = scopes,
+                scopes = scopes.map { it.identity },
                 slackResolution = row[InstallRequestTable.slackResolution],
-                stateId = row[InstallRequestTable.stateId]
+                stateId = row[InstallRequestTable.stateId],
+                optionalScopes = scopes.filter { it.optional }.mapTo(LinkedHashSet()) { it.identity },
+                optionalReviewScopes = scopes.filter { it.optional && it.optionalReview }.mapTo(LinkedHashSet()) { it.identity },
+                excludedScopes = scopes.filter { it.excluded }.mapTo(LinkedHashSet()) { it.identity },
+                scopeDescriptions = scopes.mapNotNull { s -> s.description?.let { s.identity to it } }.toMap()
             )
         } catch (e: Exception) {
             logger.error("Error mapping row to InstallRequestRecord", e)
@@ -461,6 +474,7 @@ object InstallRequestRepository {
                 }
 
                 if (request.scopes.isNotEmpty()) {
+                    val optionalReviewScopes = decision.optionalReviewScopes.toSet()
                     InstallRequestScopeTable.batchInsert(request.scopes) { scope ->
                         this[InstallRequestScopeTable.requestId] = request.id
                         this[InstallRequestScopeTable.scope] = scope.name.take(50)
@@ -469,6 +483,8 @@ object InstallRequestRepository {
                         this[InstallRequestScopeTable.tokenType] = scope.tokenType
                         this[InstallRequestScopeTable.optional] = scope.isOptional
                         this[InstallRequestScopeTable.previousApproved] = scope.isApproved
+                        this[InstallRequestScopeTable.optionalReview] = scope.isOptional &&
+                                ScopeIdentity(scope.name, scope.tokenType) in optionalReviewScopes
                     }
                 }
 
@@ -542,7 +558,9 @@ object InstallRequestRepository {
         resolutionMessage: String?,
         actorType: String = "ADMIN",
         action: String = resolution.name,
-        reason: RequestDecisionReason = RequestDecisionReason.MANUAL_OVERRIDE
+        reason: RequestDecisionReason = RequestDecisionReason.MANUAL_OVERRIDE,
+        // optional scopes which are left out of the approval, they are marked as excluded (and all others not)
+        excludedScopes: Set<ScopeIdentity>? = null
     ): String? {
         val now = Clock.System.now()
         val newState = randomString(20)
@@ -558,6 +576,22 @@ object InstallRequestRepository {
                     it[stateId] = newState
                 }
                 if (updated == 0) return@transaction null
+
+                if (excludedScopes != null) {
+                    InstallRequestScopeTable.update({ InstallRequestScopeTable.requestId eq requestId }) {
+                        it[excluded] = false
+                    }
+                    for (scope in excludedScopes) {
+                        InstallRequestScopeTable.update({
+                            (InstallRequestScopeTable.requestId eq requestId) and
+                                    (InstallRequestScopeTable.scope eq scope.name) and
+                                    (InstallRequestScopeTable.tokenType eq scope.tokenType) and
+                                    (InstallRequestScopeTable.optional eq true)
+                        }) {
+                            it[excluded] = true
+                        }
+                    }
+                }
 
                 InstallRequestHistoryTable.insert {
                     it[InstallRequestHistoryTable.requestId] = requestId

@@ -4,6 +4,7 @@ import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.RateLimits
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.model.AppRequested
+import com.fantamomo.slack.approver.model.ScopeIdentity
 import com.fantamomo.slack.approver.slack.SlackInteractionHandler
 import com.fantamomo.slack.approver.slack.SlackWorkflowService
 import com.fantamomo.slack.approver.utils.ExpiringCache
@@ -424,11 +425,15 @@ object SlackManager {
         }
     }
 
+    // grantedScopes: if not null, only these scopes are approved (all required scopes and the wanted optional ones),
+    // otherwise slack grants all requested scopes, including the optional ones
+    // see https://docs.slack.dev/admins/managing-app-approvals#approve-optional-scopes
     suspend fun approveApp(
         appId: String,
         teamId: String?,
         enterpriseId: String?,
-        requestId: String?
+        requestId: String?,
+        grantedScopes: Collection<ScopeIdentity>? = null
     ): Boolean {
         require((teamId != null) != (enterpriseId != null)) { "Either teamId or enterpriseId must be provided, but not both" }
         return try {
@@ -442,6 +447,14 @@ object SlackManager {
                     addProperty("request_id", requestId)
                 } else {
                     addProperty("app_id", appId)
+                }
+                if (grantedScopes != null) {
+                    // both are always sent: if one is missing, slack would grant all scopes of that token type
+                    fun scopesOf(type: String) = grantedScopes
+                        .filter { it.tokenType.trim().equals(type, ignoreCase = true) }
+                        .joinToString(",") { it.name.trim() }
+                    addProperty("bot_scopes", scopesOf("bot"))
+                    addProperty("user_scopes", scopesOf("user"))
                 }
             }
 

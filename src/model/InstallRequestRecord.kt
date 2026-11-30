@@ -32,4 +32,17 @@ data class InstallRequestRecord(
     // used in the "value" of buttons in the home view and review threads, to only allow the newest state to be clicked
     // (to prevent buttons clicked on an older state)
     val stateId: String?,
-)
+
+    // the optional scopes of the request, they can be left out when the request is approved
+    val optionalScopes: Set<ScopeIdentity> = emptySet(),
+    // optional scopes which are the only reason this request needs a review, the requester can continue without them
+    val optionalReviewScopes: Set<ScopeIdentity> = emptySet(),
+    // optional scopes which were left out when the request was approved (they were not granted)
+    val excludedScopes: Set<ScopeIdentity> = emptySet(),
+    // the descriptions of the scopes (from slack)
+    val scopeDescriptions: Map<ScopeIdentity, String> = emptyMap(),
+) {
+    // the scopes which are granted when the request is approved without the given optional scopes
+    fun grantedScopes(excluded: Set<ScopeIdentity> = excludedScopes): List<ScopeIdentity> =
+        scopes.filter { it !in excluded }
+}

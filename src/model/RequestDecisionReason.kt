@@ -17,5 +17,7 @@ enum class RequestDecisionReason {
     SLACK_AUTOMATION,
     THIRD_PARTY,
     CUSTOM_USER_RULE,
-    PROTECTED_APPLICATION
+    PROTECTED_APPLICATION,
+    // the requester continued without the optional scopes which needed a review
+    OPTIONAL_SCOPES_SKIPPED
 }

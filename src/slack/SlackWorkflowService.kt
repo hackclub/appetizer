@@ -121,6 +121,7 @@ object SlackWorkflowService {
             RequestDecisionReason.THIRD_PARTY -> "The request was resolved by a third party"
             RequestDecisionReason.CUSTOM_USER_RULE -> "Custom rule for this user"
             RequestDecisionReason.PROTECTED_APPLICATION -> "Protected application, only admins can approve it"
+            RequestDecisionReason.OPTIONAL_SCOPES_SKIPPED -> "Approved without the optional scopes requiring a review"
             null -> "None"
         }
         text(reason)
@@ -368,6 +369,9 @@ object SlackWorkflowService {
                                     val attributes = mutableListOf<Pair<String, TagColor>>()
 
                                     if (isOptional) attributes.add("optional" to TagColor.BROWN)
+                                    if (decision.optionalReviewScopes.any { it.name == name && it.tokenType == tokenType }) {
+                                        attributes.add("skippable" to TagColor.YELLOW)
+                                    }
                                     if (hadPreviousFinalResolutions) {
                                         val previousResolution = decisionContext.previousRequests.findLast {
                                             it.status.final && it.scopes.any { s -> name == s.name && tokenType == s.tokenType }
@@ -475,6 +479,18 @@ object SlackWorkflowService {
                                 }
                             }
                         }
+                        if (decision.optionalReviewScopes.isNotEmpty()) {
+                            richTextSection {
+                                text("Only optional scopes need a review: ", style = TextStyle(bold = true))
+                                text("the requester can continue without ")
+                                for ((index, scope) in decision.optionalReviewScopes.withIndex()) {
+                                    if (index != 0) text(", ")
+                                    text(scope.name, style = TextStyle(code = true))
+                                    text(" (${scope.tokenType})")
+                                }
+                                text(", the rest would be approved automatically.")
+                            }
+                        }
                     }
                 }
             }
@@ -520,6 +536,14 @@ object SlackWorkflowService {
                     }
                     text("\nReason: ", style = TextStyle(bold = true))
                     addReason(reason, resolutionMessage, resolvedBy)
+                    if (status == RequestStatus.APPROVED && record.excludedScopes.isNotEmpty()) {
+                        text("\nNot granted: ", style = TextStyle(bold = true))
+                        for ((index, scope) in record.excludedScopes.withIndex()) {
+                            if (index != 0) text(", ")
+                            text(scope.name, style = TextStyle(code = true))
+                            text(" (${scope.tokenType})")
+                        }
+                    }
                 }
             }
             actions {
@@ -572,16 +596,23 @@ object SlackWorkflowService {
         relevantScopes: List<String> = emptyList(),
         relevantCommands: Map<String, String> = emptyMap(),
         customMessage: String? = null,
-        resolvedBy: String? = null
+        resolvedBy: String? = null,
+        // pending review: optional scopes the requester can continue without
+        optionalReviewScopes: Collection<ScopeIdentity> = emptyList(),
+        // approved: optional scopes which were not granted
+        excludedScopes: Collection<ScopeIdentity> = emptyList()
     ) {
         val appName = if (appId.startsWith('A')) "<$MARKETPLACE_URL$appId|$appName>" else appName
         when (status) {
             RequestStatus.APPROVED -> {
                 if (reason != RequestDecisionReason.SLACK_AUTOMATION) {
                     val by = if (resolvedBy != null) "approved by <@$resolvedBy>" else "automatically approved"
+                    val excludedInfo = if (excludedScopes.isNotEmpty()) {
+                        "\n\n*These optional scopes were not granted:* ${formatScopes(excludedScopes)}"
+                    } else ""
                     SlackManager.sendDm(userId) {
                         section {
-                            markdownText(":white_check_mark: Your installation request for *$appName* has been $by!\n\nThe app is now approved and ready to be installed.")
+                            markdownText(":white_check_mark: Your installation request for *$appName* has been $by!\n\nThe app is now approved and ready to be installed.$excludedInfo")
                         }
                         if (!customMessage.isNullOrBlank()) {
                             section {
@@ -596,11 +627,17 @@ object SlackWorkflowService {
                 val scopesInfo = if (relevantScopes.isNotEmpty() && reason != RequestDecisionReason.CUSTOM_USER_RULE && reason != RequestDecisionReason.PROTECTED_APPLICATION) {
                     "\n*Restricted scopes requiring review:* `${relevantScopes.joinToString(", ")}`"
                 } else ""
+                val optionalInfo = if (optionalReviewScopes.isNotEmpty()) {
+                    "\n\n:bulb: Only optional scopes need a review (${formatScopes(optionalReviewScopes)}). If you don't need them, you can continue without them and the app is approved right away."
+                } else ""
                 SlackManager.sendDm(userId) {
                     section {
-                        markdownText(":hourglass_flowing_sand: Your installation request for *$appName* has been submitted for manual review by the approval team.$scopesInfo\n\nYou will be notified when a decision is made.")
+                        markdownText(":hourglass_flowing_sand: Your installation request for *$appName* has been submitted for manual review by the approval team.$scopesInfo\n\nYou will be notified when a decision is made.$optionalInfo")
                     }
                     actions {
+                        if (optionalReviewScopes.isNotEmpty()) {
+                            skipOptionalScopesButton(requestId, optionalReviewScopes)
+                        }
                         button {
                             text("Withdraw Request", true)
                             actionId("user_withdraw_request")
@@ -1192,6 +1229,7 @@ object SlackWorkflowService {
         val text = when (action) {
             "REQUEST_REVIEW" -> ":mag: $user requested a manual review for $app."
             "WITHDRAW" -> ":outbox_tray: $app request was withdrawn by $user."
+            "SKIP_OPTIONAL_SCOPES" -> ":white_check_mark: $app requested by $user was approved without the optional scopes requiring a review."
             else -> "$user performed $action for $app."
         }
         SlackManager.sendTextMessage(Config.SLACK_CHANNEL_LOG, text)
@@ -1379,8 +1417,17 @@ object SlackWorkflowService {
                         }
                     }
 
+                    if (req.status == RequestStatus.APPROVED && req.excludedScopes.isNotEmpty()) {
+                        context {
+                            markdownText("Not granted: ${formatScopes(req.excludedScopes)}")
+                        }
+                    }
+
                     if (req.status == RequestStatus.PENDING_REVIEW || (req.status == RequestStatus.DENIED && req.resolution == null)) {
                         actions {
+                            if (req.status == RequestStatus.PENDING_REVIEW && req.resolution == null && req.optionalReviewScopes.isNotEmpty()) {
+                                skipOptionalScopesButton(req.requestId, req.optionalReviewScopes)
+                            }
                             if (!isVerified) {
                                 button {
                                     text("Check Verification", true)
@@ -2042,6 +2089,137 @@ object SlackWorkflowService {
         }
         if (current.isNotEmpty()) chunks += current.toString()
         return chunks
+    }
+
+    // `name` (type), ... for mrkdwn texts
+    fun formatScopes(scopes: Collection<ScopeIdentity>): String =
+        scopes.joinToString(", ") { "`${it.name}` (${it.tokenType})" }
+
+    // the button for the requester to continue without the optional scopes which need a review
+    private fun ActionsBlockBuilder.skipOptionalScopesButton(requestId: String, scopes: Collection<ScopeIdentity>) {
+        button {
+            text("Continue without optional scopes", true)
+            actionId("user_skip_optional_scopes")
+            value(requestId)
+            style("primary")
+            confirm {
+                title("Skip optional scopes?", true)
+                markdownText(
+                    ("The app will be approved without these optional scopes: ${formatScopes(scopes)}\n\n" +
+                            "Features of the app which need them may not work. You can't add them to this request later.").take(300)
+                )
+                confirm("Continue", true)
+                deny("Cancel", true)
+            }
+        }
+    }
+
+    const val APPROVE_SCOPES_BLOCK_PREFIX = "approve_scopes_"
+    const val APPROVE_SCOPES_ACTION_ID = "approve_scopes_input"
+
+    // the value of a scope option in the approve modal, the token type never contains a ':', but the scope name does
+    fun scopeOptionValue(scope: ScopeIdentity): String = "${scope.tokenType}:${scope.name}"
+
+    fun parseScopeOptionValue(value: String): ScopeIdentity? {
+        val tokenType = value.substringBefore(':', "")
+        val name = value.substringAfter(':', "")
+        if (tokenType.isEmpty() || name.isEmpty()) return null
+        return ScopeIdentity(name = name, tokenType = tokenType)
+    }
+
+    // the modal which is always opened when a team member approves a request: it lists the requested scopes and the
+    // optional ones can be deselected
+    fun buildApproveModal(record: InstallRequestRecord, metadata: String, ownRequest: Boolean): JsonObject {
+        val blocks = mutableListOf<JsonObject>()
+        fun section(text: String) = JsonObject().apply {
+            addProperty("type", "section")
+            add("text", JsonObject().apply {
+                addProperty("type", "mrkdwn")
+                addProperty("text", text)
+            })
+        }
+
+        val appText = if (record.appId.startsWith('A')) "<$MARKETPLACE_URL${record.appId}|${record.appName}>" else "*${record.appName}*"
+        blocks += section("Approve $appText requested by <@${record.userId}>?")
+        if (ownRequest) {
+            blocks += section(":warning: You requested this app. Are you sure you want to approve your own request?")
+        }
+
+        val sorted = record.scopes.sortedWith(compareBy({ it.tokenType.lowercase() }, { it.name.lowercase() }))
+        val required = sorted.filter { it !in record.optionalScopes }
+        val optional = sorted.filter { it in record.optionalScopes }
+
+        if (sorted.isEmpty()) {
+            blocks += section("*Requested scopes:* None")
+        }
+
+        if (required.isNotEmpty()) {
+            val lines = required.map { "$BULLET `${it.name}` (${it.tokenType})" }
+            for ((index, chunk) in chunkLines(lines).withIndex()) {
+                blocks += section((if (index == 0) "*Required scopes* (always granted):\n" else "") + chunk)
+            }
+        }
+
+        if (optional.isNotEmpty()) {
+            blocks += JsonObject().apply { addProperty("type", "divider") }
+            // checkboxes can have at most 10 options
+            for ((index, chunk) in optional.chunked(10).withIndex()) {
+                val options = chunk.map { scope ->
+                    JsonObject().apply {
+                        add("text", JsonObject().apply {
+                            addProperty("type", "mrkdwn")
+                            val needsReview = if (scope in record.optionalReviewScopes) " :warning:" else ""
+                            addProperty("text", "`${scope.name}` (${scope.tokenType})$needsReview")
+                        })
+                        val description = record.scopeDescriptions[scope]?.trim()
+                        if (!description.isNullOrEmpty()) {
+                            add("description", plainText(if (description.length > 75) description.take(74) + "…" else description))
+                        }
+                        addProperty("value", scopeOptionValue(scope))
+                    }
+                }
+                val element = JsonObject().apply {
+                    addProperty("type", "checkboxes")
+                    addProperty("action_id", APPROVE_SCOPES_ACTION_ID)
+                    val array = JsonArray()
+                    options.forEach { array.add(it) }
+                    add("options", array)
+                    // everything is selected by default, so approving without changes grants all requested scopes
+                    val initial = JsonArray()
+                    options.forEach { initial.add(it.deepCopy()) }
+                    add("initial_options", initial)
+                }
+                blocks += inputBlock(
+                    blockId = "$APPROVE_SCOPES_BLOCK_PREFIX$index",
+                    label = if (index == 0) "Optional scopes" else "Optional scopes (continued)",
+                    element = element,
+                    optional = true,
+                    hint = if (index == 0) "Deselect the optional scopes which should not be granted." else null
+                )
+            }
+            if (record.optionalReviewScopes.isNotEmpty()) {
+                blocks += contextBlock(":warning: These optional scopes are the reason this request needs a review.")
+            }
+        } else {
+            blocks += contextBlock("This app requests no optional scopes.")
+        }
+
+        blocks += inputBlock(
+            blockId = "reason_block",
+            label = "Reason / Notes (Optional)",
+            element = textInputElement("reason_input", "Provide an explanation for this decision...", null).apply {
+                addProperty("multiline", true)
+            },
+            optional = true
+        )
+
+        return modalBase(
+            title = "Approve Request",
+            callbackId = "modal_approve_submit",
+            metadata = metadata,
+            submit = "Approve",
+            blocks = blocks
+        )
     }
 
     fun buildInfoModal(title: String, message: String): JsonObject {
