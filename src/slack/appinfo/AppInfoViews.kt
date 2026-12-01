@@ -60,15 +60,26 @@ typealias AppInfoEntry = RichTextSectionElementBuilder.() -> Unit
 // a list which is too long for the main modal, it is shown in its own (paginated) modal when the button is clicked.
 // To add a new list, add an entry here and show its button in a section with detailButtons(...).
 enum class AppInfoDetail(val title: String, val buttonLabel: String) {
+    CHECKS("Worth a look", "All hints") {
+        override fun items(d: AppDetails): List<AppInfoEntry> = AppChecks.of(d).map { check ->
+            {
+                tag(check.level.label, check.level.color)
+                text(" ${check.text}")
+            }
+        }
+
+        override fun footer(d: AppDetails) = "Hints for the review, none of them changes a decision on its own."
+    },
     INSTALLERS("Installed by", "Installed by") {
         override fun items(d: AppDetails): List<AppInfoEntry> = d.marketplace?.authorizations.orEmpty().map { auth ->
             {
-                if (auth.userId != null) user(auth.userId) else text(auth.userDisplayName ?: "unknown user")
-                auth.date?.let {
+                if (isUserId(auth.userId)) user(auth.userId!!)
+                else text(cleanLine(auth.userDisplayName) ?: cleanLine(auth.userId) ?: "unknown user")
+                plausibleEpochSeconds(auth.date)?.let {
                     text(" on ")
                     date(it)
                 }
-                auth.description?.let { text("\n${it.take(200)}", style = TextStyle(italic = true)) }
+                cleanText(auth.description, 200)?.let { text("\n$it", style = TextStyle(italic = true)) }
             }
         }
     },
@@ -79,9 +90,16 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
                 text(" ")
                 statusTag(req)
                 text(" by ")
-                user(req.userId)
+                safeUser(req.userId)
                 text(" on ")
                 date(req.requestedAt)
+                if (req.altOwner != null) {
+                    text(" ")
+                    tag("alt account", TagColor.BLUE)
+                } else if (!req.userVerified) {
+                    text(" ")
+                    tag("unverified", TagColor.RED)
+                }
                 if (req.teamId == null && req.enterpriseId != null) {
                     text(" ")
                     tag("org-wide", TagColor.ORANGE)
@@ -90,7 +108,11 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
                     text(" ")
                     tag("looked up", TagColor.PURPLE)
                 }
-                req.resolvedBy?.takeIf { it.isUserId() }?.let {
+                cleanLine(req.appName)?.takeIf { !it.equals(d.name, ignoreCase = true) }?.let {
+                    text("\nRequested as ")
+                    text(it.take(80), style = TextStyle(bold = true))
+                }
+                req.resolvedBy?.takeIf { isUserId(it) }?.let {
                     text("\nResolved by ")
                     user(it)
                 }
@@ -98,15 +120,40 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
                     text(" - ")
                     link(threadUrl(req.reviewChannelId, it), "View Thread")
                 }
+                cleanLine(req.message, 150)?.let { text("\n“$it”", style = TextStyle(italic = true)) }
             }
         }
 
         override fun footer(d: AppDetails): String? =
             if (d.totalRequestCount > d.requests.size) "Only the newest ${d.requests.size} of ${d.totalRequestCount} requests are shown." else null
     },
+    HISTORY("History", "History") {
+        override fun items(d: AppDetails): List<AppInfoEntry> = d.history.map { entry ->
+            {
+                date(entry.createdAt.epochSeconds, withTime = true)
+                text(" ")
+                text(entry.action.lowercase().replace('_', ' '), style = TextStyle(bold = true))
+                text(" ")
+                tag(entry.status.lowercase().replace('_', ' '), historyColor(entry.status))
+                if (isUserId(entry.actorId)) {
+                    text(" by ")
+                    user(entry.actorId!!)
+                } else {
+                    text(" by ${entry.actorType.lowercase()}")
+                }
+                entry.reason?.let { text(" (${it.lowercase().replace('_', ' ').take(60)})") }
+                cleanLine(entry.message, 200)?.let { text("\n$it", style = TextStyle(italic = true)) }
+            }
+        }
+
+        override fun footer(d: AppDetails): String? {
+            val id = d.historyRequestId ?: return null
+            return "History of the request `$id`, oldest first (at most the newest ${d.history.size.coerceAtLeast(1)} entries)."
+        }
+    },
     CHANNELS("Channels", "Channels") {
         override fun items(d: AppDetails): List<AppInfoEntry> =
-            d.marketplace?.channelIds.orEmpty().map { id -> { channel(id) } }
+            d.marketplace?.channelIds.orEmpty().filter { isChannelId(it) }.distinct().map { id -> { channel(id) } }
 
         override fun footer(d: AppDetails): String? {
             val other = d.marketplace?.info?.otherChannelCount ?: return null
@@ -118,7 +165,8 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
             val current = d.currentScopes.sortedWith(compareBy({ it.tokenType }, { it.name }))
             val currentKeys = current.map { it.tokenType.lowercase() to it.name.lowercase() }.toSet()
             val old = d.allRequestedScopes.filter { (it.tokenType.lowercase() to it.name.lowercase()) !in currentKeys }
-            return current.map { scopeEntry(d, it, old = false) } + old.map { scopeEntry(d, it, old = true) }
+            val added = d.scopesAddedSinceApproval.orEmpty().map { it.key() }.toSet()
+            return current.map { scopeEntry(d, it, old = false, added) } + old.map { scopeEntry(d, it, old = true, added) }
         }
 
         override fun footer(d: AppDetails) =
@@ -131,8 +179,8 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
             return names.map { name ->
                 val command = known[name]
                 val entry: AppInfoEntry = {
-                    text(name, style = TextStyle(code = true))
-                    command?.usageHint?.takeIf { it.isNotBlank() }?.let { text(" ${it.take(100)}") }
+                    text(name.take(40), style = TextStyle(code = true))
+                    cleanLine(command?.usageHint, 100)?.let { text(" $it") }
                     when (d.indexedCommands[name]) {
                         true -> {
                             text(" ")
@@ -146,10 +194,27 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
 
                         null -> {}
                     }
-                    command?.description?.takeIf { it.isNotBlank() }?.let { text("\n${it.take(200)}") }
+                    cleanLine(command?.description, 200)?.let { text("\n$it") }
                     command?.url?.let {
                         text("\nRequest URL: ", style = TextStyle(bold = true))
                         text(it.take(300), style = TextStyle(code = true))
+                        if (isDangerous(it)) {
+                            text(" ")
+                            tag("protected domain", TagColor.RED)
+                        }
+                    }
+                    val others = d.otherCommandOwners[name].orEmpty().filter { isAppId(it.appId) }
+                    if (others.isNotEmpty()) {
+                        text("\nAlso registered by: ", style = TextStyle(bold = true))
+                        for ((index, owner) in others.take(5).withIndex()) {
+                            if (index != 0) text(", ")
+                            link("$MARKETPLACE_URL${owner.appId}", owner.appId)
+                            if (owner.active) {
+                                text(" ")
+                                tag("active", TagColor.ORANGE)
+                            }
+                        }
+                        if (others.size > 5) text(" and ${others.size - 5} more")
                     }
                 }
                 entry
@@ -165,13 +230,13 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
             fun entry(kind: String, color: TagColor, shortcut: AppShortcut): AppInfoEntry = {
                 tag(kind, color)
                 text(" ")
-                text(shortcut.name, style = TextStyle(bold = true))
-                shortcut.callbackId?.let {
+                text(cleanLine(shortcut.name, 80) ?: "Unnamed", style = TextStyle(bold = true))
+                cleanLine(shortcut.callbackId, 100)?.let {
                     text(" (callback ")
                     text(it, style = TextStyle(code = true))
                     text(")")
                 }
-                if (shortcut.description.isNotBlank()) text("\n${shortcut.description.take(200)}")
+                cleanLine(shortcut.description, 200)?.let { text("\n$it") }
             }
             return market.globalShortcuts.map { entry("global", TagColor.BLUE, it) } +
                     market.messageShortcuts.map { entry("message", TagColor.PURPLE, it) }
@@ -180,30 +245,40 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
     MCP_SERVERS("MCP Servers", "MCP Servers") {
         override fun items(d: AppDetails): List<AppInfoEntry> = d.marketplace?.mcpServers.orEmpty().map { server ->
             {
-                text(server.name, style = TextStyle(bold = true))
-                text(" (${server.toolCount} tools)")
+                text(cleanLine(server.name, 80) ?: "Unnamed", style = TextStyle(bold = true))
+                text(" (${server.toolCount} ${if (server.toolCount == 1) "tool" else "tools"})")
                 server.url?.let {
                     text("\n")
                     text(it.take(300), style = TextStyle(code = true))
+                    if (isDangerous(it)) {
+                        text(" ")
+                        tag("protected domain", TagColor.RED)
+                    }
                 }
             }
         }
     },
     PERMISSIONS("Permissions", "Permissions") {
         override fun items(d: AppDetails): List<AppInfoEntry> =
-            d.marketplace?.permissions.orEmpty().map { permission -> { text(permission) } }
+            d.marketplace?.permissions.orEmpty().mapNotNull { cleanLine(it, 300) }.map { permission -> { text(permission) } }
 
         override fun footer(d: AppDetails) = "What the app is allowed to do, as described by Slack."
     },
     URLS("URLs", "URLs") {
         override fun items(d: AppDetails): List<AppInfoEntry> = d.urls().map { (label, url) ->
             {
-                text("$label: ", style = TextStyle(bold = true))
-                if (url.startsWith("http://") || url.startsWith("https://")) link(url, url.take(200))
+                text("${label.take(80)}: ", style = TextStyle(bold = true))
+                // a broken url in a link element would make slack reject the whole view
+                val safe = safeUrl(url)
+                if (safe != null) link(safe, safe.take(200))
                 else text(url.take(200), style = TextStyle(code = true))
                 if (label.isCallbackUrlLabel() && isDangerous(url)) {
                     text(" ")
                     tag("protected domain", TagColor.RED)
+                }
+                if (label.isCallbackUrlLabel() && url.trim().startsWith("http://", ignoreCase = true)) {
+                    text(" ")
+                    tag("not encrypted", TagColor.ORANGE)
                 }
             }
         }
@@ -225,6 +300,7 @@ object AppInfoViews {
     private const val RESERVED_BLOCKS = 2
 
     private const val INLINE_PREVIEW = 5
+    private const val INLINE_CHECKS = 5
     private const val ITEMS_PER_PAGE = 25
 
     const val CALLBACK_LOOKUP = "app_info_lookup_submit"
@@ -238,6 +314,7 @@ object AppInfoViews {
     val SECTIONS: List<AppInfoSection> = listOf(
         AppInfoSection { notice(it) },
         AppInfoSection { overview(it) },
+        AppInfoSection { checks(it) },
         AppInfoSection { focusRequest(it) },
         AppInfoSection { details(it) },
         AppInfoSection { capabilities(it) },
@@ -252,8 +329,41 @@ object AppInfoViews {
         companion object {
             fun decode(value: String): Metadata? {
                 val parts = value.split('|')
-                val appId = parts.getOrNull(0)?.takeIf { it.startsWith('A') } ?: return null
-                return Metadata(appId, parts.getOrNull(1)?.ifBlank { null })
+                val appId = parts.getOrNull(0)?.takeIf { isAppId(it) } ?: return null
+                return Metadata(appId, parts.getOrNull(1)?.takeIf { it.startsWith("Ar") && it.length <= 20 })
+            }
+        }
+    }
+
+    // the private metadata of the confirmation modal of an admin action.
+    // The actionable request (and its state) is stored when the modal is opened, so the action fails instead of
+    // doing something else if the request was changed in the meantime (e.g. another reviewer denied it and
+    // "approve" would suddenly approve the app for the whole organisation)
+    data class ActionMetadata(
+        val action: AppAdminAction,
+        val appId: String,
+        val focusRequestId: String?,
+        val rootViewId: String?,
+        val expectedRequestId: String?,
+        val expectedStateId: String?,
+    ) {
+        fun encode() = listOf(
+            action.name, appId, focusRequestId ?: "", rootViewId ?: "", expectedRequestId ?: "", expectedStateId ?: ""
+        ).joinToString("|")
+
+        companion object {
+            fun decode(value: String): ActionMetadata? {
+                val parts = value.split('|')
+                val action = AppAdminAction.entries.find { it.name == parts.getOrNull(0) } ?: return null
+                val appId = parts.getOrNull(1)?.takeIf { isAppId(it) } ?: return null
+                return ActionMetadata(
+                    action = action,
+                    appId = appId,
+                    focusRequestId = parts.getOrNull(2)?.ifBlank { null },
+                    rootViewId = parts.getOrNull(3)?.ifBlank { null },
+                    expectedRequestId = parts.getOrNull(4)?.ifBlank { null },
+                    expectedStateId = parts.getOrNull(5)?.ifBlank { null },
+                )
             }
         }
     }
@@ -296,23 +406,7 @@ object AppInfoViews {
             richText {
                 richTextSection {
                     text("Collecting everything we know about ")
-                    if (target.startsWith('`') && target.endsWith('`')) {
-                        val normalized = target.substring(1, target.length - 1)
-                        text(normalized, style = TextStyle(bold = true))
-                    } else if (target.startsWith('<') && target.endsWith('>') && target.contains('|')) {
-                        val before = target.substring(0, target.indexOf('|'))
-                        val after = target.substring(target.indexOf('|') + 1)
-                        if (before.startsWith("@U")) {
-                            user(before.substring(2))
-                        } else {
-                            text(after, style = TextStyle(bold = true))
-                        }
-                    } else if (target.startsWith('<') && target.endsWith('>')) {
-                        text(target.substring(1, target.length - 1), style = TextStyle(code = true))
-                    } else {
-                        text(target, style = TextStyle(code = true))
-                    }
-//                    text(target.take(100), style = TextStyle(bold = true))
+                    lookupTarget(target)
                     text(". Slack can take a few seconds, this list updates automatically.")
                 }
                 richTextList {
@@ -337,6 +431,32 @@ object AppInfoViews {
             }
         },
         close = "Close"
+    )
+
+    // renders what the user typed (a mention, a link, an id or a name) in a way that can never break the view
+    private fun RichTextObjectDsl.lookupTarget(rawTarget: String) {
+        val target = rawTarget.trim().removeSurrounding("`")
+        val inner = if (target.startsWith('<') && target.endsWith('>')) target.substring(1, target.length - 1) else null
+        val id = inner?.substringBefore('|')
+        val label = inner?.substringAfter('|', "")?.let { cleanLine(it, 80) }
+        when {
+            id != null && id.startsWith('@') && isUserId(id.substring(1)) -> user(id.substring(1))
+            id != null && id.startsWith('#') -> text("#${label ?: id.substring(1).take(30)}", style = TextStyle(bold = true))
+            label != null -> text(label, style = TextStyle(bold = true))
+            id != null -> text(cleanLine(id, 100) ?: "?", style = TextStyle(code = true))
+            else -> text(cleanLine(target, 100) ?: "?", style = TextStyle(code = true))
+        }
+    }
+
+    // shown if nothing at all is known about an app id (no requests, no marketplace page, no rules, ...)
+    fun unknownAppModal(appId: String, warnings: List<String>): JsonObject = messageModal(
+        "App not found",
+        buildString {
+            append(":mag: I don't know anything about `$appId`: it was never requested, ")
+            append("it is not restricted or protected, and Slack did not return any data for it.\n\n")
+            append("Double check the id. If the app was deleted, or only exists in another organisation, there is nothing to show.")
+            if (warnings.isNotEmpty()) append("\n\n_${warnings.joinToString(" ") { esc(it) }}_")
+        }
     )
 
     fun messageModal(title: String, message: String): JsonObject = modal(
@@ -425,6 +545,7 @@ object AppInfoViews {
     }
 
     fun actionModal(details: AppDetails, action: AppAdminAction, rootViewId: String): JsonObject {
+        val d = details
         val request = details.actionableRequest
         val name = esc(details.name)
         val explanation = when (action) {
@@ -441,7 +562,10 @@ object AppInfoViews {
             }
 
             AppAdminAction.UNINSTALL ->
-                ":warning: This uninstalls *$name* from the *whole organisation*. Users have to request it again to use it."
+                ":warning: This uninstalls *$name* from the *whole organisation*. Users have to request it again to use it." +
+                        (d.marketplace?.authorizations?.count { it.userId != null }?.takeIf { it > 0 }
+                            ?.let { "\nIt is currently installed by $it ${if (it == 1) "user" else "users"}." } ?: "") +
+                        if (d.marketplace?.info?.isInstalled == false) "\nSlack says the app is not installed at the moment." else ""
 
             AppAdminAction.PROTECT ->
                 "This protects *$name*: nobody can uninstall or restrict it anymore, and only admins can approve it." +
@@ -470,7 +594,14 @@ object AppInfoViews {
         return modalFromJson(
             title = action.title,
             callbackId = CALLBACK_ACTION,
-            metadata = "${action.name}|${details.appId}|${details.focusRequestId ?: ""}|$rootViewId",
+            metadata = ActionMetadata(
+                action = action,
+                appId = details.appId,
+                focusRequestId = details.focusRequestId,
+                rootViewId = rootViewId,
+                expectedRequestId = request?.requestId,
+                expectedStateId = request?.stateId,
+            ).encode(),
             submit = action.submit,
             blocks = blocks,
             close = "Cancel"
@@ -501,16 +632,26 @@ object AppInfoViews {
         richText {
             richTextSection {
                 text("App: ", style = TextStyle(bold = true))
-                link(d.appUrl ?: "$MARKETPLACE_URL${d.appId}", d.name)
+                // the homepage is whatever the developer typed in, it is only used if slack accepts it as a link
+                link(safeUrl(d.appUrl) ?: "$MARKETPLACE_URL${d.appId}", d.name.take(150))
                 text(" (")
                 link("$MARKETPLACE_URL${d.appId}", "marketplace")
                 text(")")
+                if (d.isSelf) {
+                    text(" ")
+                    tag("this bot", TagColor.PURPLE)
+                }
                 text("\nID: ", style = TextStyle(bold = true))
                 text(d.appId, style = TextStyle(code = true))
-                market?.info?.botUserId?.let {
+                market?.info?.botUserId?.takeIf { isUserId(it) }?.let {
                     text("\nBot: ", style = TextStyle(bold = true))
                     user(it)
-                    market.botUsername?.let { name -> text(" (@$name)") }
+                    cleanLine(market.botUsername, 80)?.let { name -> text(" (@$name)") }
+                }
+                val otherNames = d.otherNames
+                if (otherNames.isNotEmpty()) {
+                    text("\nAlso known as: ", style = TextStyle(bold = true))
+                    preview(otherNames) { text(it.take(80), style = TextStyle(italic = true)) }
                 }
                 text("\nStatus: ", style = TextStyle(bold = true))
                 if (latest != null) statusTag(latest) else tag("Never requested", TagColor.RED)
@@ -520,9 +661,32 @@ object AppInfoViews {
                 }
             }
             d.description?.let { description ->
-                richTextQuote { text(description.take(500)) }
+                richTextQuote { text(description) }
             }
         }
+    }
+
+    // hints for the reviewer (see AppChecks), the most important first
+    private fun LayoutBlockDsl.checks(ctx: AppInfoContext) {
+        val checks = AppChecks.of(ctx.details)
+        if (checks.isEmpty()) return
+        val shown = checks.take(INLINE_CHECKS)
+        richText {
+            richTextSection { text("\nWorth a look:", style = TextStyle(bold = true)) }
+            richTextList {
+                style(ListStyle.BULLET)
+                elements {
+                    for (check in shown) {
+                        richTextSection {
+                            tag(check.level.label, check.level.color)
+                            text(" ${check.text}")
+                        }
+                    }
+                }
+            }
+        }
+        // the button is only needed if not everything fits
+        if (checks.size > shown.size) detailButtons(ctx.details, AppInfoDetail.CHECKS)
     }
 
     // the request which was looked up
@@ -544,14 +708,14 @@ object AppInfoViews {
                 elements {
                     richTextSection {
                         text("Requested by: ", style = TextStyle(bold = true))
-                        user(req.userId)
+                        safeUser(req.userId)
                         text(" on ")
                         date(req.requestedAt)
                         text(" (Verified: ")
                         if (req.altOwner != null) {
                             tag("alt account", TagColor.GREEN)
                             text(" of ")
-                            user(req.altOwner)
+                            safeUser(req.altOwner)
                         } else {
                             tag("${req.userVerified}", if (req.userVerified) TagColor.GREEN else TagColor.RED)
                         }
@@ -573,20 +737,32 @@ object AppInfoViews {
                             )
                         }
                     }
-                    req.resolvedBy?.takeIf { it.isUserId() }?.let {
+                    req.resolvedBy?.takeIf { isUserId(it) }?.let {
                         richTextSection {
                             text("Resolved by: ", style = TextStyle(bold = true))
                             user(it)
-                            req.resolutionMessage?.takeIf { msg -> msg.isNotBlank() }
-                                ?.let { msg -> text(" (${msg.take(300)})") }
+                            plausibleEpochSeconds(req.resolvedAt?.epochSeconds)?.let { at ->
+                                text(" on ")
+                                date(at)
+                            }
+                            cleanLine(req.resolutionMessage, 300)?.let { msg -> text(" ($msg)") }
+                        }
+                    }
+                    if (req.optionalScopes.isNotEmpty() || req.excludedScopes.isNotEmpty()) richTextSection {
+                        text("Scopes: ", style = TextStyle(bold = true))
+                        text("${req.scopes.size} requested, ${req.optionalScopes.size} optional")
+                        if (req.excludedScopes.isNotEmpty()) {
+                            text(" ")
+                            tag("${req.excludedScopes.size} not granted", TagColor.BROWN)
                         }
                     }
                 }
             }
-            req.message?.takeIf { it.isNotBlank() }?.let { message ->
-                richTextQuote { text(message.take(500)) }
+            cleanText(req.message)?.let { message ->
+                richTextQuote { text(message) }
             }
         }
+        if (ctx.details.historyRequestId == req.requestId) detailButtons(ctx.details, AppInfoDetail.HISTORY)
     }
 
     // status, restriction, protection and who installed / requested / approved the app
@@ -595,7 +771,7 @@ object AppInfoViews {
         val info = d.marketplace?.info
         val latest = d.latestRequest
         val pending = d.requests.count { it.status == RequestStatus.PENDING_REVIEW }
-        val installers = d.marketplace?.authorizations.orEmpty().mapNotNull { it.userId }
+        val installers = d.marketplace?.authorizations.orEmpty().mapNotNull { it.userId }.filter { isUserId(it) }.distinct()
 
         richText {
             richTextSection { text("\nDetails:", style = TextStyle(bold = true)) }
@@ -607,7 +783,7 @@ object AppInfoViews {
                         when (info?.isInstalled) {
                             true -> {
                                 tag("true", TagColor.GREEN)
-                                info.dateInstalled?.let {
+                                plausibleEpochSeconds(info.dateInstalled)?.let {
                                     text(" since ")
                                     date(it)
                                 }
@@ -625,10 +801,10 @@ object AppInfoViews {
                         } else {
                             tag("true", TagColor.RED)
                             text(" by ")
-                            user(restriction.restrictedBy)
+                            safeUser(restriction.restrictedBy)
                             text(" on ")
                             date(restriction.restrictedAt.epochSeconds)
-                            restriction.reason?.takeIf { it.isNotBlank() }?.let { text(" (${it.take(200)})") }
+                            cleanLine(restriction.reason, 200)?.let { text(" ($it)") }
                         }
                     }
                     richTextSection {
@@ -639,10 +815,10 @@ object AppInfoViews {
                         } else {
                             tag("true", TagColor.BLUE)
                             text(" by ")
-                            user(protection.protectedBy)
+                            safeUser(protection.protectedBy)
                             text(" on ")
                             date(protection.protectedAt.epochSeconds)
-                            protection.reason?.takeIf { it.isNotBlank() }?.let { text(" (${it.take(200)})") }
+                            cleanLine(protection.reason, 200)?.let { text(" ($it)") }
                         }
                     }
                     richTextSection {
@@ -657,7 +833,38 @@ object AppInfoViews {
                         when {
                             orgWide -> tag("whole organisation", TagColor.ORANGE)
                             d.teamIds.isEmpty() -> text("unknown workspaces")
-                            else -> preview(d.teamIds) { text(it, style = TextStyle(code = true)) }
+                            else -> preview(d.teamIds) { text(it.take(20), style = TextStyle(code = true)) }
+                        }
+                    }
+                    val first = d.firstRequestedAt
+                    val last = d.lastRequestedAt
+                    if (first != null && last != null) richTextSection {
+                        text("Timeline: ", style = TextStyle(bold = true))
+                        text("first requested ")
+                        date(first)
+                        if (last != first) {
+                            text(", last requested ")
+                            date(last)
+                        }
+                        d.lastApprovedRequest?.let { approved ->
+                            plausibleEpochSeconds(approved.resolvedAt?.epochSeconds ?: approved.requestedAt)?.let {
+                                text(", last approved ")
+                                date(it)
+                            }
+                        }
+                    }
+                    if (d.requesters.isNotEmpty()) richTextSection {
+                        val stats = d.requesterStats
+                        text("Requesters: ", style = TextStyle(bold = true))
+                        text("${d.requesters.size} ")
+                        if (stats.verified > 0) tag("${stats.verified} verified", TagColor.GREEN)
+                        if (stats.unverified > 0) {
+                            text(" ")
+                            tag("${stats.unverified} unverified", TagColor.RED)
+                        }
+                        if (stats.altAccounts > 0) {
+                            text(" ")
+                            tag("${stats.altAccounts} alt accounts", TagColor.BLUE)
                         }
                     }
                     val flags = buildList {
@@ -685,12 +892,16 @@ object AppInfoViews {
                         when {
                             d.marketplace == null -> text("unknown", style = TextStyle(italic = true))
                             installers.isEmpty() -> text("nobody")
-                            else -> preview(installers) { user(it) }
+                            else -> {
+                                preview(installers) { user(it) }
+                                val anonymous = d.marketplace.authorizations.count { !isUserId(it.userId) }
+                                if (anonymous > 0) text(" (+$anonymous we can't see)")
+                            }
                         }
                     }
                     richTextSection {
                         text("Requested by: ", style = TextStyle(bold = true))
-                        if (d.requesters.isEmpty()) text("nobody") else preview(d.requesters) { user(it) }
+                        if (d.requesters.isEmpty()) text("nobody") else preview(d.requesters) { safeUser(it) }
                     }
                     richTextSection {
                         text("Approved by: ", style = TextStyle(bold = true))
@@ -707,12 +918,30 @@ object AppInfoViews {
                     }
                     if (d.knownCollaborators.isNotEmpty()) richTextSection {
                         text("Owners / Collaborators: ", style = TextStyle(bold = true))
-                        preview(d.knownCollaborators) { user(it) }
+                        preview(d.knownCollaborators) { safeUser(it) }
+                    }
+                    richTextSection {
+                        text("Config monitoring: ", style = TextStyle(bold = true))
+                        val monitor = d.configMonitor
+                        if (monitor == null) {
+                            text("not monitored", style = TextStyle(italic = true))
+                        } else {
+                            text("last checked ")
+                            date(monitor.checkedAt.epochSeconds, withTime = true)
+                            text(", last change ")
+                            date(monitor.updatedAt.epochSeconds)
+                            if (monitor.hasPendingChange) {
+                                text(" ")
+                                tag("change pending", TagColor.ORANGE)
+                            }
+                        }
                     }
                 }
             }
         }
-        detailButtons(d, AppInfoDetail.INSTALLERS, AppInfoDetail.REQUESTS)
+        // the history of the focused request is shown in its own section
+        val history = if (d.focusRequest == null) AppInfoDetail.HISTORY else null
+        detailButtons(d, *listOfNotNull(AppInfoDetail.INSTALLERS, AppInfoDetail.REQUESTS, history).toTypedArray())
     }
 
     // commands, shortcuts, scopes, mcp servers and channels
@@ -732,10 +961,12 @@ object AppInfoViews {
                     richTextSection {
                         text("Slash Commands: ", style = TextStyle(bold = true))
                         if (commandNames.isEmpty()) text("None") else preview(commandNames) {
-                            text(
-                                it,
-                                style = TextStyle(code = true)
-                            )
+                            text(it.take(40), style = TextStyle(code = true))
+                        }
+                        val shared = commandNames.count { d.otherCommandOwners[it].orEmpty().isNotEmpty() }
+                        if (shared > 0) {
+                            text(" ")
+                            tag("$shared also used by other apps", TagColor.ORANGE)
                         }
                     }
                     if (market != null) richTextSection {
@@ -759,24 +990,35 @@ object AppInfoViews {
                                 text(" ")
                                 tag("$review need review", TagColor.YELLOW)
                             }
+                            val optional = scopes.count { d.isOptional(it) }
+                            if (optional > 0) {
+                                text(" ")
+                                tag("$optional optional", TagColor.BLUE)
+                            }
+                            val added = d.scopesAddedSinceApproval
+                            if (!added.isNullOrEmpty()) {
+                                text(" ")
+                                tag("${added.size} new since last approval", TagColor.ORANGE)
+                            }
                         }
                     }
                     if (market != null && market.mcpServers.isNotEmpty()) richTextSection {
                         text("MCP Servers: ", style = TextStyle(bold = true))
-                        preview(market.mcpServers.map { it.name }) { text(it) }
+                        preview(market.mcpServers.map { cleanLine(it.name, 60) ?: "Unnamed" }) { text(it) }
                     }
                     if (market != null) richTextSection {
                         val info = market.info
                         text("Channels: ", style = TextStyle(bold = true))
+                        val channelIds = market.channelIds.filter { isChannelId(it) }.distinct()
                         val counts = buildList {
-                            add("${market.channelIds.size} public")
+                            add("${channelIds.size} public")
                             info.otherChannelCount?.takeIf { it > 0 }?.let { add("$it other") }
                             info.allChannelCount?.takeIf { it > 0 }?.let { add("$it in total") }
                         }
                         text(counts.joinToString(", "))
-                        if (market.channelIds.isNotEmpty()) {
+                        if (channelIds.isNotEmpty()) {
                             text(" (")
-                            preview(market.channelIds) { channel(it) }
+                            preview(channelIds) { channel(it) }
                             text(")")
                         }
                     }
@@ -813,8 +1055,9 @@ object AppInfoViews {
         actions {
             adminButton(AppAdminAction.APPROVE, "Approve", "primary")
             if (!isProtected) {
-                if (isRestrictEnabled()) adminButton(AppAdminAction.RESTRICT, "Restrict", "danger")
-                if (isUninstallEnabled()) adminButton(AppAdminAction.UNINSTALL, "Uninstall", "danger")
+                // the bot can not restrict or uninstall itself, that would end the approval process for everyone
+                if (isRestrictEnabled() && !d.isSelf) adminButton(AppAdminAction.RESTRICT, "Restrict", "danger")
+                if (isUninstallEnabled() && !d.isSelf) adminButton(AppAdminAction.UNINSTALL, "Uninstall", "danger")
                 adminButton(AppAdminAction.PROTECT, "Protect", null)
             } else {
                 adminButton(AppAdminAction.UNPROTECT, "Remove Protection", null)
@@ -832,7 +1075,8 @@ object AppInfoViews {
         val lines = buildList {
             addAll(d.warnings)
             if (skippedSections > 0) add("$skippedSections sections are hidden to stay below the block limit.")
-            add("Collected ${formatDate(System.currentTimeMillis() / 1000, withTime = true)}")
+            // the details are cached for a while, so this is not always "now"
+            add("Collected ${formatDate(d.collectedAt, withTime = true)}")
         }
         context { markdownText(lines.joinToString("\n").take(3000)) }
     }
@@ -917,17 +1161,13 @@ object AppInfoViews {
 
 // ---- shared formatting helpers (also used by AppInfoDetail) ----
 
-private fun String.isUserId() = startsWith('U') || startsWith('W')
 
 // escapes user provided text for mrkdwn
 internal fun esc(text: String): String = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-// some slack apis return milliseconds instead of seconds
-private fun toEpochSeconds(value: Long) = if (value > 100_000_000_000L) value / 1000 else value
-
 // renders the date in the time zone of the viewer (mrkdwn)
 internal fun formatDate(epochSeconds: Long, withTime: Boolean = false): String {
-    val seconds = toEpochSeconds(epochSeconds)
+    val seconds = plausibleEpochSeconds(epochSeconds) ?: return "at an unknown time"
     val fallback = JavaInstant.ofEpochSecond(seconds).atOffset(ZoneOffset.UTC).let {
         if (withTime) "${it.toLocalDate()} ${it.toLocalTime().withNano(0)} UTC" else it.toLocalDate().toString()
     }
@@ -935,11 +1175,30 @@ internal fun formatDate(epochSeconds: Long, withTime: Boolean = false): String {
     return "<!date^$seconds^$format|$fallback>"
 }
 
-// renders the date in the time zone of the viewer (rich text)
-private fun RichTextObjectDsl.date(epochSeconds: Long) {
-    val seconds = toEpochSeconds(epochSeconds)
-    val fallback = JavaInstant.ofEpochSecond(seconds).atOffset(ZoneOffset.UTC).toLocalDate().toString()
-    date(seconds.toInt(), "{date_short_pretty}", null, null, fallback)
+// renders the date in the time zone of the viewer (rich text), broken timestamps are shown as "unknown date"
+private fun RichTextObjectDsl.date(epochSeconds: Long, withTime: Boolean = false) {
+    val seconds = plausibleEpochSeconds(epochSeconds)
+    if (seconds == null) {
+        text("unknown date", style = TextStyle(italic = true))
+        return
+    }
+    val fallback = JavaInstant.ofEpochSecond(seconds).atOffset(ZoneOffset.UTC).let {
+        if (withTime) "${it.toLocalDate()} ${it.toLocalTime().withNano(0)} UTC" else it.toLocalDate().toString()
+    }
+    date(seconds.toInt(), if (withTime) "{date_short_pretty} {time}" else "{date_short_pretty}", null, null, fallback)
+}
+
+// a user element if the value is a user id, plain text otherwise (slack rejects user elements with anything else)
+private fun RichTextObjectDsl.safeUser(userId: String?) {
+    if (isUserId(userId)) user(userId!!) else text(cleanLine(userId, 40) ?: "unknown", style = TextStyle(code = true))
+}
+
+private fun historyColor(status: String) = when (status.uppercase()) {
+    "APPROVED" -> TagColor.GREEN
+    "DENIED" -> TagColor.RED
+    "PENDING_REVIEW" -> TagColor.YELLOW
+    "WITHDRAWN" -> TagColor.BLUE
+    else -> TagColor.GRAY
 }
 
 internal fun threadUrl(channel: String?, ts: String): String =
@@ -964,9 +1223,9 @@ private fun developerTypeColor(type: String) = when (type.lowercase()) {
     else -> TagColor.BROWN
 }
 
-private fun scopeEntry(d: AppDetails, scope: ScopeIdentity, old: Boolean): AppInfoEntry = {
-    text(scope.name, style = TextStyle(code = true))
-    text(" - ${scope.tokenType.lowercase()} ")
+private fun scopeEntry(d: AppDetails, scope: ScopeIdentity, old: Boolean, added: Set<Pair<String, String>>): AppInfoEntry = {
+    text(scope.name.take(80), style = TextStyle(code = true))
+    text(" - ${scope.tokenType.lowercase().take(10)} ")
     when (d.scopeAction(scope)) {
         RuleAction.ALLOW -> tag("allowed", TagColor.GREEN)
         RuleAction.REVIEW -> tag("review", TagColor.YELLOW)
@@ -976,10 +1235,24 @@ private fun scopeEntry(d: AppDetails, scope: ScopeIdentity, old: Boolean): AppIn
     if (old) {
         text(" ")
         tag("only in older requests", TagColor.BROWN)
+    } else {
+        if (d.isOptional(scope)) {
+            text(" ")
+            tag("optional", TagColor.BLUE)
+        }
+        if (d.isExcluded(scope)) {
+            text(" ")
+            tag("not granted", TagColor.BROWN)
+        }
+        if (scope.key() in added) {
+            text(" ")
+            tag("new since last approval", TagColor.ORANGE)
+        }
     }
+    d.scopeDescription(scope)?.let { text("\n$it", style = TextStyle(italic = true)) }
 }
 
-private fun String.isCallbackUrlLabel() = this != "Homepage" && this != "Marketplace"
+internal fun String.isCallbackUrlLabel() = this != "Homepage" && this != "Marketplace"
 
 // all urls we know of, as (label, url)
 internal fun AppDetails.urls(): List<Pair<String, String>> = buildList {
@@ -993,9 +1266,9 @@ internal fun AppDetails.urls(): List<Pair<String, String>> = buildList {
     }
 }.distinctBy { it.second }
 
-// whether the url points to one of our own (or slack's) domains, an app should never send requests there
+// whether the url points to one of our own (or slack's) domains, an app should never send requests there.
+// urlHost handles the tricks (user info like "https://x@hackclub.com", a trailing dot, upper case, ...)
 internal fun isDangerous(url: String): Boolean {
-    val host = url.substringAfter("://", "").substringBefore('/').substringBefore(':').lowercase()
-    if (host.isEmpty()) return false
+    val host = urlHost(url) ?: return false
     return Constants.DANGEROUS_DOMAINS.any { host == it || host.endsWith(".$it") }
 }

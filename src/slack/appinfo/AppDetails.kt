@@ -1,14 +1,14 @@
 package com.fantamomo.slack.approver.slack.appinfo
 
+import com.fantamomo.slack.approver.App
+import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.manager.AppInfoManager
 import com.fantamomo.slack.approver.manager.InstallRequestRepository
 import com.fantamomo.slack.approver.model.*
 import com.fantamomo.slack.approver.utils.ExpiringCache
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.*
 import org.slf4j.LoggerFactory
-import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
@@ -29,22 +29,47 @@ data class AppDetails(
     val marketplace: AppMarketplaceDetails?,
     // things that went wrong while collecting, shown in the modal so nobody thinks the data is complete
     val warnings: List<String>,
+    // the history of historyRequestId (the focused request, or the newest one), oldest first
+    val history: List<RequestHistoryEntry> = emptyList(),
+    val historyRequestId: String? = null,
+    // other apps which registered one of the commands of this app, command -> owners
+    val otherCommandOwners: Map<String, List<CommandOwner>> = emptyMap(),
+    // null if the app is not monitored for configuration changes (only approved apps are)
+    val configMonitor: AppConfigMonitorState? = null,
+    // when the data was collected (unix seconds), the cached details are shown for up to 15 minutes
+    val collectedAt: Long = System.currentTimeMillis() / 1000,
+    // whether the app is this bot (it can never restrict or uninstall itself)
+    val isSelf: Boolean = false,
 ) {
     val latestRequest: InstallRequestRecord? get() = requests.firstOrNull()
     val focusRequest: InstallRequestRecord? get() = focusRequestId?.let { id -> requests.firstOrNull { it.requestId == id } }
 
+    // never blank: Slack rejects a header with an empty text, and app names can be anything
     val name: String
-        get() = latestRequest?.appName ?: marketplace?.name ?: appId
+        get() = cleanLine(latestRequest?.appName) ?: cleanLine(marketplace?.name) ?: appId
 
-    val description: String? get() = latestRequest?.appDescription?.takeIf { it.isNotBlank() }
+    val description: String? get() = cleanText(latestRequest?.appDescription)
     val developerType: AppDevelopmentType? get() = latestRequest?.developerType
-    val appUrl: String? get() = latestRequest?.appUrl?.takeIf { it.isNotBlank() }
+    val appUrl: String? get() = latestRequest?.appUrl?.trim()?.takeIf { it.isNotBlank() }
+
+    // other names the app had in older requests or has on the marketplace (apps can be renamed at any time)
+    val otherNames: List<String>
+        get() {
+            val current = name.lowercase()
+            return (requests.map { it.appName } + listOfNotNull(marketplace?.name))
+                .mapNotNull { cleanLine(it) }
+                .distinctBy { it.lowercase() }
+                .filter { it.lowercase() != current }
+        }
 
     // the request which can still be approved/denied by the team (pending or automatically denied)
     val actionableRequest: InstallRequestRecord?
         get() = requests.firstOrNull {
             it.status == RequestStatus.PENDING_REVIEW || (it.status == RequestStatus.DENIED && it.resolution == null)
         }
+
+    val lastApprovedRequest: InstallRequestRecord?
+        get() = requests.firstOrNull { it.status == RequestStatus.APPROVED }
 
     val requesters: List<String> get() = requests.map { it.userId }.distinct()
 
@@ -57,7 +82,7 @@ data class AppDetails(
         get() = requests
             .filter { it.resolution == RequestDecision.APPROVED }
             .mapNotNull { it.resolvedBy }
-            .filter { it.startsWith('U') || it.startsWith('W') }
+            .filter { isUserId(it) }
             .distinct()
 
     val teamIds: List<String> get() = requests.mapNotNull { it.teamId }.distinct()
@@ -66,12 +91,41 @@ data class AppDetails(
     val isApproved: Boolean
         get() = requests.any { it.status == RequestStatus.APPROVED } || marketplace?.info?.isInstalled == true
 
+    val firstRequestedAt: Long? get() = requests.mapNotNull { plausibleEpochSeconds(it.requestedAt) }.minOrNull()
+    val lastRequestedAt: Long? get() = requests.mapNotNull { plausibleEpochSeconds(it.requestedAt) }.maxOrNull()
+
+    // how the (distinct) requesters were verified at the time of their newest request
+    val requesterStats: RequesterStats
+        get() {
+            val newestPerUser = requests.distinctBy { it.userId }
+            return RequesterStats(
+                verified = newestPerUser.count { it.userVerified && it.altOwner == null },
+                unverified = newestPerUser.count { !it.userVerified && it.altOwner == null },
+                altAccounts = newestPerUser.count { it.altOwner != null },
+            )
+        }
+
     // the scopes of the newest request, these are the scopes the app currently wants
     val currentScopes: List<ScopeIdentity> get() = latestRequest?.scopes.orEmpty()
 
     // every scope that was ever requested (by any request)
     val allRequestedScopes: List<ScopeIdentity>
-        get() = requests.flatMap { it.scopes }.distinctBy { it.tokenType.lowercase() to it.name.lowercase() }
+        get() = requests.flatMap { it.scopes }.distinctBy { it.key() }
+
+    // scopes of the newest request which were not granted by the last approval (null if there is nothing to compare)
+    val scopesAddedSinceApproval: List<ScopeIdentity>?
+        get() {
+            val latest = latestRequest ?: return null
+            val approved = lastApprovedRequest ?: return null
+            if (latest.requestId == approved.requestId) return null
+            val granted = approved.grantedScopes().map { it.key() }.toSet()
+            return latest.scopes.filter { it.key() !in granted }
+        }
+
+    // whether we know anything at all about the app (if not, the id is probably wrong)
+    val isKnown: Boolean
+        get() = requests.isNotEmpty() || marketplace != null || restriction != null || protection != null ||
+                indexedCommands.isNotEmpty() || configMonitor != null
 
     // evaluates a scope against the scope rules (as the latest requester would get it)
     fun scopeAction(scope: ScopeIdentity): RuleAction? {
@@ -81,21 +135,45 @@ data class AppDetails(
             .minWithOrNull(ScopeRulePrecedenceComparator)
             ?.action
     }
+
+    fun isOptional(scope: ScopeIdentity): Boolean = latestRequest?.optionalScopes.orEmpty().any { it.key() == scope.key() }
+
+    fun isExcluded(scope: ScopeIdentity): Boolean = latestRequest?.excludedScopes.orEmpty().any { it.key() == scope.key() }
+
+    fun scopeDescription(scope: ScopeIdentity): String? =
+        requests.firstNotNullOfOrNull { req -> req.scopeDescriptions.entries.firstOrNull { it.key.key() == scope.key() }?.value }
+            ?.let { cleanLine(it, 200) }
 }
+
+data class RequesterStats(val verified: Int, val unverified: Int, val altAccounts: Int)
+
+// scopes are compared case insensitive, slack is not always consistent with the token type ("bot" vs "BOT")
+internal fun ScopeIdentity.key() = tokenType.lowercase() to name.lowercase()
 
 // collects AppDetails and caches them, so the detail views (users, channels, ...) open instantly
 object AppDetailsService {
     private val logger = LoggerFactory.getLogger(AppDetailsService::class.java)
 
     private const val MAX_REQUESTS = 100
+    private const val MAX_HISTORY = 50
 
     // slack sometimes takes very long (or never answers), the modal must not wait forever
     private val SLACK_TIMEOUT = 20.seconds
+
+    // our own database should answer fast, if it does not, something is wrong and the modal shows an error
+    private val DATABASE_TIMEOUT = 15.seconds
+
+    // details collected this recently are reused even if fresh data was requested,
+    // so a double click (or two reviewers looking at the same app) does not load everything twice
+    private const val FRESH_ENOUGH_SECONDS = 5
 
     // bounded and expiring, the details of an app can be large (e.g. thousands of channel ids).
     // The ttl is refreshed every time the details are used, so an open modal keeps its data.
     private val CACHE_TTL = 15.minutes
     private val cache = ExpiringCache<String, AppDetails>(maxSize = 25, defaultTtl = CACHE_TTL)
+
+    // loads which are currently running, key is appId|focusRequestId
+    private val inFlight = ConcurrentHashMap<String, Deferred<AppDetails>>()
 
     // returns the cached details without loading anything (or null)
     fun getCached(appId: String, focusRequestId: String? = null): AppDetails? {
@@ -110,12 +188,44 @@ object AppDetailsService {
         forceRefresh: Boolean = false,
         progress: AppInfoProgress? = null
     ): AppDetails {
-        if (!forceRefresh) {
-            getCached(appId, focusRequestId)?.let { return it }
+        val cached = getCached(appId, focusRequestId)
+        if (cached != null) {
+            val age = System.currentTimeMillis() / 1000 - cached.collectedAt
+            // the focused request (and its history) must be part of the cached data
+            val hasFocus = focusRequestId == null || cached.historyRequestId == focusRequestId
+            if (hasFocus && (!forceRefresh || age in 0..FRESH_ENOUGH_SECONDS)) {
+                progress?.markAll(StepState.DONE)
+                return cached
+            }
         }
-        val details = collect(appId, focusRequestId, progress)
-        cache[appId] = details
-        return details
+
+        val key = "$appId|${focusRequestId ?: ""}"
+        val running = inFlight[key]
+        if (running != null && running.isActive) {
+            // someone else is already loading the same app, wait for it instead of asking slack twice
+            progress?.markAll(StepState.RUNNING)
+            val details = running.await()
+            progress?.markAll(StepState.DONE)
+            return details.copy(focusRequestId = focusRequestId)
+        }
+
+        // runs in the application scope, so a cancelled caller does not cancel the load of the others
+        val deferred = App.scope.async(start = CoroutineStart.LAZY) { collect(appId, focusRequestId, progress) }
+        val existing = inFlight.putIfAbsent(key, deferred)
+        if (existing != null && existing.isActive) {
+            deferred.cancel()
+            progress?.markAll(StepState.RUNNING)
+            return existing.await().also { progress?.markAll(StepState.DONE) }.copy(focusRequestId = focusRequestId)
+        }
+        if (existing != null) inFlight[key] = deferred
+
+        try {
+            val details = deferred.await()
+            cache[appId] = details
+            return details
+        } finally {
+            inFlight.remove(key, deferred)
+        }
     }
 
     fun invalidate(appId: String) {
@@ -123,17 +233,51 @@ object AppDetailsService {
         AppInfoManager.removeFromCache(appId)
     }
 
+    private fun AppInfoProgress.markAll(state: StepState) {
+        val snapshot = snapshot()
+        for (step in CollectStep.entries) {
+            if (step == CollectStep.LOOKUP) continue
+            if (snapshot[step] != StepState.SKIPPED && snapshot[step] != StepState.FAILED) this[step] = state
+        }
+    }
+
     private suspend fun collect(appId: String, focusRequestId: String?, progress: AppInfoProgress?): AppDetails = coroutineScope {
         val warnings = java.util.concurrent.CopyOnWriteArrayList<String>()
 
-        // runs a step and reports its state
+        // runs a required step and reports its state, if it fails the whole modal fails
+        // (e.g. showing "not restricted" because the restriction could not be loaded would be wrong)
         suspend fun <T> step(step: CollectStep, block: suspend () -> T): T {
             progress?.set(step, StepState.RUNNING)
             return try {
-                block().also { progress?.set(step, StepState.DONE) }
+                (withTimeoutOrNull(DATABASE_TIMEOUT) { block() }
+                    ?: throw IllegalStateException("Step $step of $appId timed out"))
+                    .also { progress?.set(step, StepState.DONE) }
             } catch (e: Exception) {
                 progress?.set(step, StepState.FAILED)
                 throw e
+            }
+        }
+
+        // runs an optional step, if it fails the modal is still shown (with a warning)
+        suspend fun <T> optionalStep(step: CollectStep, fallback: T, warning: String, block: suspend () -> T): T {
+            progress?.set(step, StepState.RUNNING)
+            return try {
+                val result = withTimeoutOrNull(DATABASE_TIMEOUT) { block() }
+                if (result == null) {
+                    progress?.set(step, StepState.FAILED)
+                    warnings += "$warning (timed out)."
+                    fallback
+                } else {
+                    progress?.set(step, StepState.DONE)
+                    result
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn("Optional step $step failed for $appId", e)
+                progress?.set(step, StepState.FAILED)
+                warnings += "$warning."
+                fallback
             }
         }
 
@@ -187,7 +331,10 @@ object AppDetailsService {
                 var loaded = InstallRequestRepository.getRequestsForApp(appId, MAX_REQUESTS)
                 // the focused request may be older than the newest MAX_REQUESTS requests
                 if (focusRequestId != null && loaded.none { it.requestId == focusRequestId }) {
-                    InstallRequestRepository.getRequest(focusRequestId)?.let { loaded = loaded + it }
+                    InstallRequestRepository.getRequest(focusRequestId)
+                        // a request id of another app must never be shown as part of this app
+                        ?.takeIf { it.appId == appId }
+                        ?.let { loaded = loaded + it }
                 }
                 count to loaded
             }
@@ -201,22 +348,66 @@ object AppDetailsService {
                 )
             }
         }
-        val commands = async { step(CollectStep.COMMANDS) { InstallRequestRepository.getIndexedCommands(appId) } }
+        val commands = async {
+            optionalStep(CollectStep.COMMANDS, emptyMap<String, Boolean>() to emptyMap(), "The command index could not be loaded") {
+                val own = InstallRequestRepository.getIndexedCommands(appId)
+                own to InstallRequestRepository.findOtherCommandOwners(own.keys, appId)
+            }
+        }
+        val monitor = async {
+            optionalStep(CollectStep.MONITOR, Optional.EMPTY, "The configuration monitoring state could not be loaded") {
+                Optional(InstallRequestRepository.getConfigMonitorState(appId))
+            }
+        }
 
         val (count, loadedRequests) = requests.await()
         val (restriction, protection, rules) = policy.await()
+
+        // the history of the focused request, or of the newest one
+        val historyRequestId = focusRequestId?.takeIf { id -> loadedRequests.any { it.requestId == id } }
+            ?: loadedRequests.firstOrNull()?.requestId
+        val history = if (historyRequestId == null) {
+            progress?.set(CollectStep.HISTORY, StepState.SKIPPED)
+            emptyList()
+        } else {
+            optionalStep(CollectStep.HISTORY, emptyList(), "The history of the request could not be loaded") {
+                InstallRequestRepository.getRequestHistory(historyRequestId, MAX_HISTORY)
+            }
+        }
+
+        if (focusRequestId != null && loadedRequests.none { it.requestId == focusRequestId }) {
+            warnings += "The request `$focusRequestId` does not belong to this app."
+        }
+
+        val (ownCommands, otherOwners) = commands.await()
+        val marketplace = marketplaceDeferred.await()
 
         AppDetails(
             appId = appId,
             focusRequestId = focusRequestId,
             requests = loadedRequests,
-            totalRequestCount = count,
+            totalRequestCount = count.coerceAtLeast(loadedRequests.size.toLong()),
             restriction = restriction,
             protection = protection,
-            indexedCommands = commands.await(),
+            indexedCommands = ownCommands,
             scopeRules = rules,
-            marketplace = marketplaceDeferred.await(),
+            marketplace = marketplace,
             warnings = warnings.toList(),
+            history = history,
+            historyRequestId = historyRequestId,
+            otherCommandOwners = otherOwners,
+            configMonitor = monitor.await().value,
+            isSelf = isSelf(appId),
         )
+    }
+
+    // SharedData.appId is only set after the startup checks, and is null if the bot token is not an app token
+    private fun isSelf(appId: String): Boolean = runCatching { SharedData.appId == appId }.getOrDefault(false)
+
+    // withTimeoutOrNull can not distinguish "no value" from "timed out", so nullable results are wrapped
+    private class Optional<T>(val value: T?) {
+        companion object {
+            val EMPTY = Optional<AppConfigMonitorState>(null)
+        }
     }
 }

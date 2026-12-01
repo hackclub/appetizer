@@ -1304,6 +1304,83 @@ object InstallRequestRepository {
         }
     }
 
+    // the newest entries of the history of a request, returned oldest first
+    suspend fun getRequestHistory(requestId: String, limit: Int = 50): List<RequestHistoryEntry> {
+        return try {
+            DatabaseManager.transaction {
+                InstallRequestHistoryTable.selectAll()
+                    .where { InstallRequestHistoryTable.requestId eq requestId }
+                    .orderBy(InstallRequestHistoryTable.id, SortOrder.DESC)
+                    .limit(limit)
+                    .toList()
+                    .map {
+                        RequestHistoryEntry(
+                            status = it[InstallRequestHistoryTable.status],
+                            actorId = it[InstallRequestHistoryTable.actorId],
+                            actorType = it[InstallRequestHistoryTable.actorType],
+                            action = it[InstallRequestHistoryTable.action],
+                            reason = it[InstallRequestHistoryTable.reason],
+                            message = it[InstallRequestHistoryTable.message],
+                            createdAt = it[InstallRequestHistoryTable.createdAt],
+                        )
+                    }
+                    .reversed()
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logger.error("Error occurred while loading the history of request $requestId", e)
+            throw e
+        }
+    }
+
+    // other apps which registered one of the given commands, command -> owners
+    suspend fun findOtherCommandOwners(commands: Collection<String>, excludeAppId: String): Map<String, List<CommandOwner>> {
+        if (commands.isEmpty()) return emptyMap()
+        return try {
+            DatabaseManager.transaction {
+                AppCommandsTable.select(AppCommandsTable.command, AppCommandsTable.app, AppCommandsTable.active)
+                    .where { (AppCommandsTable.command inList commands.take(200)) and (AppCommandsTable.app neq excludeAppId) }
+                    .limit(500)
+                    .toList()
+                    .groupBy({ it[AppCommandsTable.command] }) {
+                        CommandOwner(it[AppCommandsTable.app], it[AppCommandsTable.active])
+                    }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logger.error("Error occurred while loading the other owners of the commands of app $excludeAppId", e)
+            throw e
+        }
+    }
+
+    // the state of the configuration monitoring (only approved apps are monitored), null if it is not monitored
+    suspend fun getConfigMonitorState(appId: String): AppConfigMonitorState? {
+        return try {
+            DatabaseManager.transaction {
+                AppConfigSnapshotTable.select(
+                    AppConfigSnapshotTable.requestId,
+                    AppConfigSnapshotTable.checkedAt,
+                    AppConfigSnapshotTable.updatedAt,
+                    AppConfigSnapshotTable.pendingSnapshot
+                )
+                    .where { AppConfigSnapshotTable.appId eq appId }
+                    .singleOrNull()
+                    ?.let {
+                        AppConfigMonitorState(
+                            requestId = it[AppConfigSnapshotTable.requestId],
+                            checkedAt = it[AppConfigSnapshotTable.checkedAt],
+                            updatedAt = it[AppConfigSnapshotTable.updatedAt],
+                            hasPendingChange = it[AppConfigSnapshotTable.pendingSnapshot] != null,
+                        )
+                    }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logger.error("Error occurred while loading the config monitor state of app $appId", e)
+            throw e
+        }
+    }
+
     private fun escapeLike(value: String): String =
         value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 

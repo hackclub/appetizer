@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import org.slf4j.LoggerFactory
+import java.util.concurrent.ConcurrentHashMap
 import com.google.gson.JsonObject as GsonObject
 
 // handles everything around the app info modal (opened via "/app-approver info <app>" or the button in the review queue)
@@ -67,7 +68,9 @@ object AppInfoHandler {
                 is AppLookup.Result.Found -> {
                     progress[CollectStep.LOOKUP] = StepState.DONE
                     val details = AppDetailsService.get(result.appId, result.requestId, forceRefresh = true, progress = progress)
-                    AppInfoViews.mainModal(details, viewer)
+                    // a typo in an app id is not an error, but there is nothing useful to show
+                    if (details.isKnown) AppInfoViews.mainModal(details, viewer)
+                    else AppInfoViews.unknownAppModal(details.appId, details.warnings)
                 }
             }
         }
@@ -201,8 +204,11 @@ object AppInfoHandler {
         progress.finish(view)
     }
 
-    // the message why the action is not allowed because the app is protected, or null if it is allowed
+    // the message why the action is not allowed because the app is protected (or this bot), or null if it is allowed
     private fun protectionError(details: AppDetails, action: AppAdminAction): String? {
+        if (details.isSelf && (action == AppAdminAction.RESTRICT || action == AppAdminAction.UNINSTALL)) {
+            return "*${esc(details.name)}* is this bot. It can not restrict or uninstall itself, nobody could approve anything afterwards."
+        }
         if (details.protection == null) return null
         return when (action) {
             AppAdminAction.RESTRICT -> "*${esc(details.name)}* is protected and can not be restricted by anyone. Remove the protection first."
@@ -212,13 +218,20 @@ object AppInfoHandler {
         }
     }
 
+    // actions which are currently executed (appId|action), so a double click or two admins at the same time
+    // can not run the same action twice (e.g. two "approved for the organisation" log messages)
+    private val runningActions = ConcurrentHashMap.newKeySet<String>()
+
     // the admin confirmed an action in the confirmation modal
     suspend fun handleActionSubmit(userId: String, privateMetadata: String, reason: String?) {
-        val parts = privateMetadata.split('|')
-        val action = AppAdminAction.entries.find { it.name == parts.getOrNull(0) } ?: return
-        val appId = parts.getOrNull(1)?.takeIf { it.startsWith('A') } ?: return
-        val requestId = parts.getOrNull(2)?.ifBlank { null }
-        val rootViewId = parts.getOrNull(3)?.ifBlank { null }
+        val metadata = AppInfoViews.ActionMetadata.decode(privateMetadata) ?: run {
+            logger.warn("Invalid metadata of the app info action modal: ${privateMetadata.take(200)}")
+            return
+        }
+        val action = metadata.action
+        val appId = metadata.appId
+        val requestId = metadata.focusRequestId
+        val rootViewId = metadata.rootViewId
 
         val viewer = viewer(userId)
         if (!viewer.isAdmin) {
@@ -226,13 +239,22 @@ object AppInfoHandler {
             return
         }
 
-        val notice = try {
-            execute(userId, action, AppDetailsService.get(appId, requestId, forceRefresh = true), reason?.trim()?.ifBlank { null })
+        val key = "$appId|${action.name}"
+        val notice = if (!runningActions.add(key)) {
+            AppInfoNotice("This action is already being performed by someone else, please wait a moment.", success = false)
+        } else try {
+            // never use cached data here, the decision must be based on the current state
+            AppDetailsService.invalidate(appId)
+            val details = AppDetailsService.get(appId, requestId, forceRefresh = true)
+            staleError(details, action, metadata)
+                ?: execute(userId, action, details, reason?.trim()?.ifBlank { null })
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger.error("Failed to perform $action on $appId by $userId", e)
             AppInfoNotice("Something went wrong, check the logs.", success = false)
+        } finally {
+            runningActions.remove(key)
         }
 
         AppDetailsService.invalidate(appId)
@@ -247,6 +269,20 @@ object AppInfoHandler {
             }
             SlackManager.updateView(rootViewId, view)
         }
+    }
+
+    // the action was confirmed for a specific state of the app, if it changed since then the admin has to look again
+    // (e.g. the pending request was denied by another reviewer and "approve" would now approve the whole organisation)
+    private fun staleError(details: AppDetails, action: AppAdminAction, metadata: AppInfoViews.ActionMetadata): AppInfoNotice? {
+        if (action != AppAdminAction.APPROVE && action != AppAdminAction.RESTRICT) return null
+        val current = details.actionableRequest
+        val changed = current?.requestId != metadata.expectedRequestId ||
+                (metadata.expectedStateId != null && current?.stateId != metadata.expectedStateId)
+        if (!changed) return null
+        return AppInfoNotice(
+            "The requests of this app changed while the confirmation was open, nothing was done. Please check the app again.",
+            success = false
+        )
     }
 
     // executes the action and returns the notice shown at the top of the modal
