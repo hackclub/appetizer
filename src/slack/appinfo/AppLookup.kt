@@ -258,7 +258,8 @@ object AppLookup {
             }
             val json = SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
             if ((json["ok"] as? JsonPrimitive)?.booleanOrNull != true) {
-                logger.warn("$method failed for $value: ${json["error"]}")
+                // mostly wrong input (user_not_found, bot_not_found, ...), not a problem of the program
+                logger.info("$method failed for $value: ${json["error"]}")
                 null
             } else json
         } catch (e: CancellationException) {
