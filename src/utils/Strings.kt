@@ -46,3 +46,10 @@ fun maskSlackToken(token: String): String {
         }
     }.joinToString("-")
 }
+
+private val SLACK_TOKEN_REGEX = Regex("""\bxox[a-z]-[A-Za-z0-9%/+=._-]+|\bxapp-[A-Za-z0-9-]+""")
+
+/**
+ * Masks every Slack token (`xox?-...`, `xapp-...`) inside a text, e.g. a log message which is shown in Slack.
+ */
+fun maskSlackTokens(text: String): String = SLACK_TOKEN_REGEX.replace(text) { maskSlackToken(it.value) }
