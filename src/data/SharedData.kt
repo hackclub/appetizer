@@ -3,7 +3,9 @@ package com.fantamomo.slack.approver.data
 import com.fantamomo.slack.approver.utils.oneTimeSetProperty
 import com.google.gson.Gson
 import com.slack.api.util.json.GsonFactory
+import com.fantamomo.slack.approver.utils.Metrics
 import io.ktor.client.*
+import io.ktor.client.plugins.api.*
 import io.ktor.client.engine.okhttp.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.plugins.websocket.*
@@ -19,8 +21,20 @@ object SharedData {
     // that i even need to use this: TODO: switch completely to kotlinx.serialization.json
     val gson: Gson = GsonFactory.createSnakeCase()
 
+    // counts every outgoing request for the System tab of the App Home
+    private val metricsPlugin = createClientPlugin("Metrics") {
+        onRequest { _, _ -> Metrics.outgoingHttp.increment() }
+        onResponse { response ->
+            // 101 is the websocket upgrade
+            if (!response.status.isSuccess() && response.status != HttpStatusCode.SwitchingProtocols) {
+                Metrics.outgoingHttpFailed.increment()
+            }
+        }
+    }
+
     val httpClient = HttpClient(OkHttp) {
         install(WebSockets)
+        install(metricsPlugin)
         install(ContentNegotiation) {
             // do i even need this, i dont know: TODO: figure this out
             json(json)
