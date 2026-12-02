@@ -517,6 +517,7 @@ object InstallRequestRepository {
             logger.error("Error saving requests $request", e)
             throw e
         }
+        RequestEvents.changed(request.id)
     }
 
     suspend fun updateReviewMessageTs(requestId: String, ts: String) {
@@ -605,7 +606,7 @@ object InstallRequestRepository {
                     it[InstallRequestHistoryTable.stateId] = newState
                 }
                 newState
-            }
+            }.also { if (it != null) RequestEvents.changed(requestId) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger.error("Error updating resolution for request $requestId", e)
@@ -654,6 +655,7 @@ object InstallRequestRepository {
             logger.error("Error updating resolution for request $requestId", e)
             throw e
         }
+        RequestEvents.changed(requestId)
         return newState
     }
 
@@ -713,7 +715,7 @@ object InstallRequestRepository {
                     it[InstallRequestHistoryTable.stateId] = newStateId
                 }
                 newStateId
-            }
+            }.also { if (it != null) RequestEvents.changed(requestId) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger.error("Error updating status for request $requestId", e)
