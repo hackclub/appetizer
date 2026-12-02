@@ -31,7 +31,12 @@
         "chat:write",
         "im:read",
         "im:write",
-        "commands"
+        "commands",
+        "channels:history",
+        "groups:history",
+        "reactions:write",
+        "pins:write",
+        "chat:write.customize"
       ]
     },
     "pkce_enabled": false
@@ -39,10 +44,13 @@
   "settings": {
     "event_subscriptions": {
       "user_events": [
-        "app_requested"
+        "app_requested",
+        "app_installed"
       ],
       "bot_events": [
-        "app_home_opened"
+        "app_home_opened",
+        "message.channels",
+        "message.groups"
       ]
     },
     "interactivity": {
