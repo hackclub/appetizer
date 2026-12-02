@@ -80,6 +80,7 @@ object DecisionEngine {
                 status = RequestStatus.PENDING_REVIEW,
                 reason = RequestDecisionReason.PROTECTED_APPLICATION,
                 relevantRestrictedScopes = result.relevantRestrictedScopes,
+                catchAllScopes = result.catchAllScopes,
                 requiresManualReview = true,
                 explanation = "The application is protected and can only be approved by an admin (it would have been approved: ${result.explanation})"
             )
@@ -88,6 +89,14 @@ object DecisionEngine {
     }
 
     private fun evaluateRules(context: DecisionContext): DecisionResult {
+        val catchAll = mutableSetOf<String>()
+        val result = evaluateRules(context, catchAll)
+        val catchAllScopes = result.relevantRestrictedScopes.filterTo(LinkedHashSet()) { it in catchAll }
+        return if (catchAllScopes.isEmpty()) result else result.copy(catchAllScopes = catchAllScopes)
+    }
+
+    // catchAll: gets the names of the scopes whose deciding rule is a catch-all rule
+    private fun evaluateRules(context: DecisionContext, catchAll: MutableSet<String>): DecisionResult {
 
         // 1. if the request was resolved by slack automation, we cannot do anything, so return the resolution status
         val resolutionStatus = context.request.resolution?.status?.lowercase()?.let { status -> SlackResolution.entries.find { status == it.value } }
@@ -175,11 +184,24 @@ object DecisionEngine {
             val tokenType = tokenType1.trim()
             val identity = ScopeIdentity(scopeName.lowercase(), tokenType.lowercase())
 
-            val globalAction = evaluateScopeRules(context, scopeName, tokenType)
+            val globalRule = findScopeRule(context, scopeName, tokenType)
+            val globalAction = globalRule?.action
 
             val userRule = context.userRules
                 .filter { rule -> rule.matches(context.request.user.id, scopeName, tokenType) }
                 .minWithOrNull(CustomUserRulePrecedenceComparator)
+
+            // the rule which decides the scope, used to know if a scope was only decided by a catch-all rule
+            val decidingMatcher = when {
+                userRule == null -> globalRule?.matcher
+                // these user rules only change how the scope rules are applied
+                userRule.action == UserRuleAction.SKIP_REVIEW || userRule.action == UserRuleAction.TREAT_AS_VERIFIED ->
+                    (if (userRule.action == UserRuleAction.TREAT_AS_VERIFIED && !context.isUserVerified)
+                        findScopeRule(context, scopeName, tokenType, isVerified = true) else globalRule)?.matcher
+                        ?: userRule.matcher
+                else -> userRule.matcher
+            }
+            if (decidingMatcher is ScopeMatcher.AllScopeMatcher) catchAll += scopeName
 
             if (userRule != null) {
                 appliedUserRules += userRule
@@ -354,9 +376,16 @@ object DecisionEngine {
         scopeName: String,
         tokenType: String,
         isVerified: Boolean = context.isUserVerified
-    ): RuleAction? =
+    ): RuleAction? = findScopeRule(context, scopeName, tokenType, isVerified)?.action
+
+    // the scope rule with the highest precedence, or null if no scope rule matches
+    private fun findScopeRule(
+        context: DecisionContext,
+        scopeName: String,
+        tokenType: String,
+        isVerified: Boolean = context.isUserVerified
+    ): ScopeRule? =
         context.scopeRules
             .filter { rule -> rule.matches(scopeName, tokenType, isVerified) }
             .minWithOrNull(ScopeRulePrecedenceComparator)
-            ?.action
 }
