@@ -1,6 +1,8 @@
 package com.fantamomo.slack.approver.slack
 
 import com.fantamomo.slack.approver.data.Config
+import com.fantamomo.slack.approver.manager.ApprovalsChannelManager
+import com.fantamomo.slack.approver.manager.ReviewAnchorManager
 import com.fantamomo.slack.approver.manager.CommandManager
 import com.fantamomo.slack.approver.manager.InstallRequestRepository
 import com.fantamomo.slack.approver.manager.SlackManager
@@ -96,7 +98,7 @@ object SlackInteractionHandler {
             return
         }
         logger.debug("Received slash command: $text")
-        CommandManager.execute(responseUrl, text.trim().split(Regex("\\s+")))
+        CommandManager.execute(responseUrl, text.trim().split(Regex("\\s+")), userId)
     }
 
     private suspend fun handleBlockActions(json: JsonObject) {
@@ -157,6 +159,14 @@ object SlackInteractionHandler {
                     updateHome = false
                 )
 
+                "home_system" -> SlackWorkflowService.setHomeView(
+                    userId,
+                    SlackWorkflowService.HomeView.SYSTEM,
+                    updateHome = false
+                )
+
+                ReviewAnchorManager.ACTION_THREAD_DONE -> handleThreadDone(userId, value, json)
+
                 "admin_add_user_rule" -> handleAdminAddUserRule(userId, triggerId)
                 "admin_user_rule_menu" -> {
                     val selected =
@@ -198,6 +208,22 @@ object SlackInteractionHandler {
         // if the action came from the app home, we need to republish the home, because the state may have changed
         if ((json["view"] as? JsonObject)?.get("type")?.jsonPrimitive?.content == "home") {
             SlackWorkflowService.publishAppHome(userId)
+        }
+    }
+
+    // the "Done" button of a thread in the anchor message of the review channel
+    private suspend fun handleThreadDone(userId: String, threadTs: String, json: JsonObject) {
+        val channel = (json["channel"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull ?: Config.SLACK_CHANNEL_REVIEW
+        if (!isAdmin(userId) && !InstallRequestRepository.isTeamMemberAuthorized(userId)) {
+            logger.info("User $userId is not allowed to mark review thread $threadTs as done")
+            SlackManager.sendEphemeral(channel, userId) {
+                section { markdownText(":no_entry_sign: Only team members can mark threads as done.") }
+            }
+            return
+        }
+        if (!ReviewAnchorManager.finishThread(channel, threadTs, userId)) {
+            // someone else was faster, the anchor is updated anyway
+            logger.info("Review thread $threadTs was already done when $userId clicked done")
         }
     }
 
@@ -389,6 +415,7 @@ object SlackInteractionHandler {
             appId = record.appId,
             action = RequestDecision.APPROVED
         )
+        ApprovalsChannelManager.postActor(record, userId, ApprovalsChannelManager.Action.APPROVED)
         return true
     }
 
@@ -717,6 +744,7 @@ object SlackInteractionHandler {
             appId = record.appId,
             action = RequestDecision.DENIED
         )
+        ApprovalsChannelManager.postActor(record, userId, ApprovalsChannelManager.Action.DENIED)
     }
 
     private suspend fun executeRestrict(
@@ -836,6 +864,7 @@ object SlackInteractionHandler {
             appId = record.appId,
             action = RequestDecision.RESTRICTED
         )
+        ApprovalsChannelManager.postActor(record, userId, ApprovalsChannelManager.Action.RESTRICTED)
         return true
     }
 
