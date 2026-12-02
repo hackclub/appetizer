@@ -4,7 +4,11 @@
             <pattern>%d{YYYY-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
         </encoder>
     </appender>
-    <root level="DEBUG">
+    <!-- counts warnings and errors for the System tab of the App Home -->
+    <appender name="STATS" class="com.fantamomo.slack.approver.utils.LogStatsAppender"/>
+    <!-- DEBUG for everything (netty, okhttp, ktor, ...) costs a lot of CPU, set LOG_LEVEL=DEBUG when needed -->
+    <root level="${LOG_LEVEL:-INFO}">
+        <appender-ref ref="STATS"/>
         <appender-ref ref="STDOUT"/>
     </root>
     <logger name="org.eclipse.jetty" level="INFO"/>
