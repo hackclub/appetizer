@@ -3,11 +3,11 @@ package com.fantamomo.slack.approver.manager
 import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.RateLimits
 import com.fantamomo.slack.approver.data.SharedData
-import com.fantamomo.slack.approver.model.AppRequested
 import com.fantamomo.slack.approver.model.ScopeIdentity
 import com.fantamomo.slack.approver.slack.SlackInteractionHandler
-import com.fantamomo.slack.approver.slack.SlackWorkflowService
 import com.fantamomo.slack.approver.utils.ExpiringCache
+import com.fantamomo.slack.approver.utils.Metrics
+import com.fantamomo.slack.approver.utils.RateLimitAvoider
 import com.slack.api.model.block.LayoutBlock
 import com.slack.api.model.kotlin_extension.block.dsl.LayoutBlockDsl
 import com.slack.api.model.kotlin_extension.block.withBlocks
@@ -96,6 +96,97 @@ object SlackManager {
             null
         }
     }
+
+    // the result of a Slack Web API call: json is set if slack answered ok, otherwise error is set
+    class ApiResult(val json: JsonObject?, val error: String?) {
+        val ok: Boolean get() = json != null && error == null
+    }
+
+    // calls a method of the Slack Web API with the bot token and a JSON body (used for methods which change something).
+    // Failures are NOT logged here (except at debug level), because for optional features a failure is expected
+    // (missing scope, not in channel, ...), the caller decides how important it is
+    suspend fun botApi(
+        method: String,
+        rateLimit: RateLimitAvoider? = null,
+        low: Boolean = false,
+        body: com.google.gson.JsonObject.() -> Unit
+    ): ApiResult {
+        val json = com.google.gson.JsonObject().apply(body)
+        return callApi(method) {
+            val call: suspend () -> HttpResponse = {
+                SharedData.httpClient.post("$SLACK_API/$method") {
+                    bearerAuth(Config.SLACK_BOT_TOKEN)
+                    contentType(ContentType.Application.Json)
+                    setBody(SharedData.gson.toJson(json))
+                }
+            }
+            rateLimit?.withLimit(low = low) { call() } ?: call()
+        }
+    }
+
+    // like botApi, but as a GET with query parameters
+    suspend fun botApiGet(
+        method: String,
+        params: Map<String, String>,
+        rateLimit: RateLimitAvoider? = null,
+        low: Boolean = false,
+    ): ApiResult = callApi(method) {
+        val call: suspend () -> HttpResponse = {
+            SharedData.httpClient.get("$SLACK_API/$method") {
+                bearerAuth(Config.SLACK_BOT_TOKEN)
+                for ((key, value) in params) parameter(key, value)
+            }
+        }
+        rateLimit?.withLimit(low = low) { call() } ?: call()
+    }
+
+    private suspend fun callApi(method: String, call: suspend () -> HttpResponse): ApiResult {
+        return try {
+            val text = call().bodyAsText()
+            val json = SharedData.json.parseToJsonElement(text).jsonObject
+            if (json["ok"]?.jsonPrimitive?.booleanOrNull == true) {
+                ApiResult(json, null)
+            } else {
+                val error = json["error"]?.jsonPrimitive?.contentOrNull ?: "unknown_error"
+                Metrics.slackApiErrors.increment()
+                if (error == "missing_scope") SlackScopes.markMissing(json["needed"]?.jsonPrimitive?.contentOrNull)
+                logger.debug("{} failed: {}", method, text)
+                ApiResult(null, error)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.debug("Error calling $method", e)
+            ApiResult(null, "exception: ${e::class.simpleName}: ${e.message}")
+        }
+    }
+
+    // a link to a message, it never pings anyone (the org url works for every workspace of the org)
+    fun permalink(channel: String, ts: String, threadTs: String? = null): String {
+        val base = SharedData.slackOrgUrl.toString().trimEnd('/')
+        val link = "$base/archives/$channel/p${ts.replace(".", "")}"
+        return if (threadTs != null && threadTs != ts) "$link?thread_ts=$threadTs&cid=$channel" else link
+    }
+
+    suspend fun deleteMessage(channel: String, ts: String): ApiResult =
+        botApi("chat.delete", RateLimits.CHAT_DELETE) {
+            addProperty("channel", channel)
+            addProperty("ts", ts)
+        }
+
+    suspend fun addReaction(channel: String, ts: String, name: String): ApiResult =
+        botApi("reactions.add", RateLimits.REACTIONS) {
+            addProperty("channel", channel)
+            addProperty("timestamp", ts)
+            addProperty("name", name)
+        }
+
+    suspend fun removeReaction(channel: String, ts: String, name: String): ApiResult =
+        botApi("reactions.remove", RateLimits.REACTIONS) {
+            addProperty("channel", channel)
+            addProperty("timestamp", ts)
+            addProperty("name", name)
+        }
 
     suspend fun sendTextMessage(
         channel: String,
@@ -691,7 +782,7 @@ object SlackManager {
                     if (result == SocketResult.DISCONNECT) {
                         logger.info("Slack requested a Socket Mode reconnect")
                     } else {
-                        logger.warn("Slack Socket Mode connection closed")
+                        logger.info("Slack Socket Mode connection closed")
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -783,7 +874,7 @@ object SlackManager {
                                     null
                                 }
 
-                                logger.warn("Slack Socket Mode closed connection: $reason")
+                                logger.info("Slack Socket Mode closed the connection: $reason")
                                 break
                             }
 
@@ -829,7 +920,8 @@ object SlackManager {
             "disconnect" -> {
                 val reason = json["reason"]?.jsonPrimitive?.contentOrNull
 
-                logger.warn("Slack requested Socket Mode disconnect: $reason")
+                // slack does this regularly (e.g. refresh_requested), it is not a problem
+                logger.info("Slack requested a Socket Mode reconnect: $reason")
 
                 try {
                     session.close(CloseReason(CloseReason.Codes.NORMAL, "Slack requested reconnect"))
@@ -882,43 +974,12 @@ object SlackManager {
             "events_api" -> {
                 val payload = json["payload"]?.jsonObject ?: return
                 val event = payload["event"]?.jsonObject ?: return
-
-                when (val eventType = event["type"]?.jsonPrimitive?.contentOrNull) {
-                    "app_requested" -> {
-                        logger.debug("Received app_requested event: {}", json)
-                        try {
-                            val appRequested = SharedData.json.decodeFromJsonElement(
-                                AppRequested.serializer(),
-                                event["app_request"]?.jsonObject ?: throw Exception("Missing app_request field")
-                            )
-
-//                            logger.info("Received scopes for app_requested event: ${appRequested.scopes}")
-
-                            AppManager.incomingAppRequest(appRequested)
-                        } catch (e: Exception) {
-                            logger.error("Failed to process app_requested event: $json", e)
-                        }
-                    }
-
-                    "app_home_opened" -> {
-                        val userId = event["user"]?.jsonPrimitive?.contentOrNull
-                        if (userId != null) {
-                            try {
-                                SlackWorkflowService.handleAppHomeOpened(userId)
-                            } catch (e: Exception) {
-                                logger.error("Failed to handle app_home_opened event for user $userId", e)
-                            }
-                        }
-                    }
-
-                    else -> {
-                        logger.debug("Unhandled Slack event type: $eventType")
-                    }
-                }
+                SlackEventDispatcher.handle(event)
             }
 
             "interactive" -> {
                 val payload = json["payload"]?.jsonObject ?: return
+                Metrics.incomingSlack.increment()
 
                 try {
                     SlackInteractionHandler.handlePayload(payload)
@@ -929,6 +990,7 @@ object SlackManager {
 
             "slash_commands" -> {
                 val payload = json["payload"]?.jsonObject ?: return
+                Metrics.incomingSlack.increment()
 
 //                logger.info("Received Slack slash command payload: $payload")
 
