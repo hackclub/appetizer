@@ -21,6 +21,10 @@ object RateLimits {
     val VIEWS_UPDATE = create(100)                  // https://docs.slack.dev/reference/methods/views.update
     val USERS_INFO = create(100)                    // https://docs.slack.dev/reference/methods/users.info
     val BOTS_INFO = create(100)                     // https://docs.slack.dev/reference/methods/bots.info
+    val CHAT_DELETE = create(50)                    // https://docs.slack.dev/reference/methods/chat.delete
+    val REACTIONS = create(50)                      // https://docs.slack.dev/reference/methods/reactions.add
+    val PINS = create(20)                           // https://docs.slack.dev/reference/methods/pins.add
+    val CONVERSATIONS_HISTORY = create(50)          // https://docs.slack.dev/reference/methods/conversations.history
 
     val AUTH_CHECK = create(60)                     // https://auth.hackclub.com/docs/api
 
