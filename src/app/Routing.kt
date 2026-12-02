@@ -4,10 +4,9 @@ package com.fantamomo.slack.approver.app
 import com.fantamomo.slack.approver.App
 import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.SharedData
-import com.fantamomo.slack.approver.manager.AppManager
-import com.fantamomo.slack.approver.model.AppRequested
+import com.fantamomo.slack.approver.manager.SlackEventDispatcher
+import com.fantamomo.slack.approver.utils.Metrics
 import com.fantamomo.slack.approver.slack.SlackInteractionHandler
-import com.fantamomo.slack.approver.slack.SlackWorkflowService
 import com.fantamomo.slack.approver.utils.SlackRequestVerifier
 import io.ktor.http.*
 import io.ktor.server.application.*
@@ -148,6 +147,7 @@ private suspend fun handleSlackEndpoint(
         val payload = params["payload"]
 
         if (!payload.isNullOrBlank()) {
+            Metrics.incomingSlack.increment()
             call.respond(HttpStatusCode.OK)
 
             scope.launch {
@@ -185,6 +185,7 @@ private suspend fun handleSlackEndpoint(
                 put("trigger_id", params["trigger_id"].orEmpty())
             }
 
+            Metrics.incomingSlack.increment()
             call.respond(HttpStatusCode.OK)
 
             scope.launch {
@@ -240,38 +241,12 @@ private suspend fun handleSlackEndpoint(
             call.respond(HttpStatusCode.OK)
 
             scope.launch {
-                try {
-                    when (eventPayload["type"]?.jsonPrimitive?.contentOrNull) {
-                        "app_requested" -> {
-                            val requestElement = eventPayload["app_request"] ?: eventPayload
-
-                            val appRequested =
-                                SharedData.json.decodeFromJsonElement(AppRequested.serializer(), requestElement)
-
-                            AppManager.incomingAppRequest(appRequested)
-                        }
-
-                        "app_home_opened" -> {
-                            val userId = eventPayload["user"]?.jsonPrimitive?.contentOrNull
-
-                            if (!userId.isNullOrBlank()) {
-                                SlackWorkflowService.handleAppHomeOpened(userId)
-                            }
-                        }
-
-                        else -> {
-                            logger.warn("Unknown Slack event type: ${eventPayload["type"]}")
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    logger.error("Failed to process Slack event", e)
-                }
+                SlackEventDispatcher.handle(eventPayload)
             }
         }
 
         "block_actions", "view_submission" -> {
+            Metrics.incomingSlack.increment()
             call.respond(HttpStatusCode.OK)
 
             scope.launch {
