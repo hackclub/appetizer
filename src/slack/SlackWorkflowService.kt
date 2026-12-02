@@ -4,11 +4,10 @@ import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.Constants
 import com.fantamomo.slack.approver.data.Constants.BULLET
 import com.fantamomo.slack.approver.data.Constants.MARKETPLACE_URL
+import com.fantamomo.slack.approver.data.Settings
+import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.decision.DecisionContext
-import com.fantamomo.slack.approver.manager.InstallRequestRepository
-import com.fantamomo.slack.approver.manager.SettingsManager
-import com.fantamomo.slack.approver.manager.SlackManager
-import com.fantamomo.slack.approver.manager.VerificationManager
+import com.fantamomo.slack.approver.manager.*
 import com.fantamomo.slack.approver.model.*
 import com.fantamomo.slack.approver.utils.ExpiringCache
 import com.fantamomo.slack.approver.utils.blockkit.TagColor
@@ -44,7 +43,7 @@ object SlackWorkflowService {
     // only used for a 30-second cooldown, so the entries can expire (before, every user stayed in this map forever)
     private val appHomeCheckCooldown = ExpiringCache<String, Instant>(maxSize = 5_000, defaultTtl = 30.seconds)
 
-    enum class HomeView { TEAM, REQUESTS, ADMIN, INFO }
+    enum class HomeView { TEAM, REQUESTS, ADMIN, INFO, SYSTEM }
 
     private data class HomeTab(val view: HomeView, val label: String, val actionId: String)
 
@@ -55,7 +54,7 @@ object SlackWorkflowService {
     private val scopeTests = ConcurrentHashMap<String, ScopeTestInput>()
 
     private fun isScopeInfoScreenEnabled(): Boolean =
-        "true".equals(SettingsManager["scope_info_screen"], ignoreCase = true)
+        SettingsManager.bool(Settings.SCOPE_INFO_SCREEN)
 
     private fun statusEmoji(status: RequestStatus): String = when (status) {
         RequestStatus.PENDING_REVIEW -> "hourglass_flowing_sand"
@@ -222,6 +221,9 @@ object SlackWorkflowService {
             }
         } ?: return null
 
+        // the anchor message must stay below the new review message (also without the message events)
+        ReviewAnchorManager.channelMessagePosted()
+
         SlackManager.sendMessage(Config.SLACK_CHANNEL_REVIEW, messageTs) {
             richText {
                 val userMessageWithNewLines = request.message?.contains('\n') == true
@@ -362,7 +364,8 @@ object SlackWorkflowService {
                                         text = name,
                                         style = TextStyle(
                                             code = true,
-                                            bold = decision.relevantRestrictedScopes.contains(name)
+                                            // scopes only decided by a catch-all rule are not highlighted
+                                            bold = decision.shownRestrictedScopes.contains(name.trim())
                                         )
                                     )
                                     text(" - $tokenType")
@@ -470,10 +473,10 @@ object SlackWorkflowService {
                                 text(decision.explanation)
                             }
                         }
-                        if (decision.relevantRestrictedScopes.isNotEmpty()) {
+                        if (decision.shownRestrictedScopes.isNotEmpty()) {
                             richTextSection {
                                 text("Restricted scopes: ", style = TextStyle(bold = true))
-                                for ((index, scope) in decision.relevantRestrictedScopes.withIndex()) {
+                                for ((index, scope) in decision.shownRestrictedScopes.withIndex()) {
                                     if (index != 0) text(", ")
                                     text(scope, style = TextStyle(code = true))
                                 }
@@ -898,8 +901,8 @@ object SlackWorkflowService {
                 } else if (decision.reason == RequestDecisionReason.CUSTOM_USER_RULE) {
                     ":hourglass_flowing_sand: $user requested $app (submitted for manual review)."
                 } else {
-                    val scopes = if (decision.relevantRestrictedScopes.isNotEmpty()) {
-                        ": `${decision.relevantRestrictedScopes.joinToString(", ")}`"
+                    val scopes = if (decision.shownRestrictedScopes.isNotEmpty()) {
+                        ": `${decision.shownRestrictedScopes.joinToString(", ")}`"
                     } else ""
                     ":hourglass_flowing_sand: $user requested $app (submitted for manual review because it requests restricted scopes$scopes)."
                 }
@@ -912,8 +915,8 @@ object SlackWorkflowService {
                     }
 
                     RequestDecisionReason.RESTRICTED_SCOPE -> {
-                        val scopes = if (decision.relevantRestrictedScopes.isNotEmpty()) {
-                            ": `${decision.relevantRestrictedScopes.joinToString(", ")}`"
+                        val scopes = if (decision.shownRestrictedScopes.isNotEmpty()) {
+                            ": `${decision.shownRestrictedScopes.joinToString(", ")}`"
                         } else ""
                         ":no_entry_sign: $user requested $app, but the request was automatically denied because it requests restricted scopes$scopes."
                     }
@@ -1068,7 +1071,7 @@ object SlackWorkflowService {
                     style(ListStyle.BULLET)
                     richTextSection {
                         text("settings", style = TextStyle(code = true))
-                        text(": Shows all settings")
+                        text(": Shows all settings with their current value and what they do")
                     }
                 }
                 richTextList {
@@ -1076,15 +1079,51 @@ object SlackWorkflowService {
                     indent(1)
                     richTextSection {
                         text("set <name> <value>", style = TextStyle(code = true))
-                        text(": Sets the value of a setting")
+                        text(": Sets a setting (")
+                        text("true", style = TextStyle(code = true))
+                        text("/")
+                        text("false", style = TextStyle(code = true))
+                        text(", or a ")
+                        text("#channel", style = TextStyle(code = true))
+                        text(")")
                     }
                     richTextSection {
-                        text("remove <name>", style = TextStyle(code = true))
-                        text(": Removes a setting")
+                        text("reset <name>", style = TextStyle(code = true))
+                        text(": Resets a setting to its default (")
+                        text("remove", style = TextStyle(code = true))
+                        text(" works too)")
                     }
                     richTextSection {
                         text("get <name>", style = TextStyle(code = true))
-                        text(": Gets the value of a setting")
+                        text(": Shows the value of a setting")
+                    }
+                }
+
+                richTextList {
+                    style(ListStyle.BULLET)
+                    richTextSection {
+                        text("threads", style = TextStyle(code = true))
+                        text(": Lists the open threads people started in the review channel (shown in the anchor message)")
+                    }
+                }
+                richTextList {
+                    style(ListStyle.BULLET)
+                    indent(1)
+                    richTextSection {
+                        text("done <link>", style = TextStyle(code = true))
+                        text(": Marks a thread as done (threads are done automatically after 14 days without a reply)")
+                    }
+                    richTextSection {
+                        text("reopen <link>", style = TextStyle(code = true))
+                        text(": Opens a done thread again, or starts tracking a thread")
+                    }
+                }
+
+                richTextList {
+                    style(ListStyle.BULLET)
+                    richTextSection {
+                        text("anchor refresh", style = TextStyle(code = true))
+                        text(": Posts the anchor message of the review channel again")
                     }
                 }
 
@@ -1251,7 +1290,8 @@ object SlackWorkflowService {
     }
 
     suspend fun setHomeView(userId: String, view: HomeView, updateHome: Boolean = true) {
-        if (view == HomeView.ADMIN && !SlackInteractionHandler.isAdmin(userId)) return
+        // the admin and system tabs are only for admins
+        if ((view == HomeView.ADMIN || view == HomeView.SYSTEM) && !SlackInteractionHandler.isAdmin(userId)) return
         homeViews[userId] = view
         if (updateHome) {
             publishAppHome(userId)
@@ -1262,7 +1302,7 @@ object SlackWorkflowService {
         val stored = homeViews[userId]
         val allowed = when (stored) {
             HomeView.TEAM -> isTeam
-            HomeView.ADMIN -> isAdmin
+            HomeView.ADMIN, HomeView.SYSTEM -> isAdmin
             HomeView.INFO -> isScopeInfoScreenEnabled()
             HomeView.REQUESTS -> true
             null -> false
@@ -1280,6 +1320,7 @@ object SlackWorkflowService {
             HomeView.REQUESTS -> publishRequestsHome(userId, isAdmin, isTeam)
             HomeView.ADMIN -> publishAdminHome(userId, isAdmin, isTeam)
             HomeView.INFO -> publishInfoHome(userId, isAdmin, isTeam)
+            HomeView.SYSTEM -> publishSystemHome(userId, isAdmin, isTeam)
         }
     }
 
@@ -1289,6 +1330,7 @@ object SlackWorkflowService {
             HomeTab(HomeView.REQUESTS, "My Requests", "home_requests"),
             if (isAdmin) HomeTab(HomeView.ADMIN, "Admin", "home_admin") else null,
             if (isScopeInfoScreenEnabled()) HomeTab(HomeView.INFO, "Scope Policy", "home_info") else null,
+            if (isAdmin) HomeTab(HomeView.SYSTEM, "System", "home_system") else null,
         )
         // Nothing to switch between
         if (tabs.size < 2) return
@@ -1572,6 +1614,130 @@ object SlackWorkflowService {
                     }
                 }
                 divider()
+            }
+        }
+    }
+
+    private fun formatBytes(bytes: Long?): String = when {
+        bytes == null || bytes < 0 -> "unknown"
+        bytes >= 1024L * 1024 * 1024 -> "%.2f GiB".format(bytes / (1024.0 * 1024 * 1024))
+        bytes >= 1024L * 1024 -> "%.1f MiB".format(bytes / (1024.0 * 1024))
+        else -> "%.0f KiB".format(bytes / 1024.0)
+    }
+
+    private fun formatDuration(duration: kotlin.time.Duration): String {
+        val days = duration.inWholeDays
+        val hours = duration.inWholeHours % 24
+        val minutes = duration.inWholeMinutes % 60
+        return when {
+            days > 0 -> "${days}d ${hours}h ${minutes}m"
+            hours > 0 -> "${hours}h ${minutes}m"
+            minutes > 0 -> "${minutes}m ${duration.inWholeSeconds % 60}s"
+            else -> "${duration.inWholeSeconds}s"
+        }
+    }
+
+    private fun percent(part: Double, whole: Double?): String =
+        if (whole == null || whole <= 0) "" else " (%.0f%%)".format(part / whole * 100)
+
+    // the System tab, only for admins: memory, cpu, traffic, warnings/errors, database and optional features
+    private suspend fun publishSystemHome(userId: String, isAdmin: Boolean, isTeam: Boolean) {
+        if (!isAdmin) return publishRequestsHome(userId, false, isTeam)
+        val stats = SystemStats.collect()
+
+        fun cores(value: Double) = "%.1f%% of a core".format(value * 100) + percent(value, stats.cpuLimitCores).replace("%)", "% of the limit)")
+
+        val memoryLines = buildList {
+            add("*Heap:* ${formatBytes(stats.heapUsed)} used, ${formatBytes(stats.heapCommitted)} committed, ${formatBytes(stats.heapMax)} max")
+            add("*Non-heap (metaspace, code, ...):* ${formatBytes(stats.nonHeapUsed)}")
+            stats.processRss?.let { add("*Process (RSS):* ${formatBytes(it)}") }
+            if (stats.containerMemoryUsed != null) {
+                val limit = stats.containerMemoryLimit
+                add("*Container:* ${formatBytes(stats.containerMemoryUsed)}" +
+                        (if (limit != null) " of ${formatBytes(limit)}" + percent(stats.containerMemoryUsed.toDouble(), limit.toDouble()) else " (no limit)"))
+            }
+        }
+
+        val cpuLines = buildList {
+            add("*Limit:* " + (stats.cpuLimitCores?.let { "%.2f cores".format(it) } ?: "none") + ", ${stats.availableProcessors} processors visible to the JVM")
+            if (stats.cpuRecentCores != null && stats.cpuRecentWindow != null) {
+                add("*Since the last refresh (${formatDuration(stats.cpuRecentWindow)}):* ${cores(stats.cpuRecentCores)}")
+            } else {
+                add("*Since the last refresh:* refresh the tab to see it")
+            }
+            add("*Since the start:* ${cores(stats.cpuSinceStartCores)}")
+            stats.systemLoad?.let { add("*System load (1m):* %.2f".format(it)) }
+            if (stats.throttledPeriods != null && stats.totalPeriods != null) {
+                add("*Throttled:* ${stats.throttledPeriods} of ${stats.totalPeriods} periods" +
+                        percent(stats.throttledPeriods.toDouble(), stats.totalPeriods.toDouble()) +
+                        (stats.throttledTime?.let { ", ${formatDuration(it)} in total" } ?: ""))
+            }
+            add("*Threads:* ${stats.threads} (peak ${stats.peakThreads}), *GC:* ${stats.gcCount} collections, ${stats.gcTime.inWholeMilliseconds} ms")
+        }
+
+        val trafficLines = listOf(
+            "*Requests from Slack:* %.2f/s (1m), %.2f/s (15m), ${stats.incomingTotal} since the start".format(stats.incomingPerSecond1m, stats.incomingPerSecond15m),
+            "*Outgoing HTTP requests:* %.2f/s (1m), %.2f/s (15m), ${stats.outgoingTotal} since the start (${stats.outgoingFailedTotal} failed)".format(stats.outgoingPerSecond1m, stats.outgoingPerSecond15m),
+            "*Slack API errors:* ${stats.slackApiErrorsTotal} since the start (includes expected ones, e.g. missing optional scopes)",
+        )
+
+        val databaseLines = buildList {
+            add("*Size:* ${formatBytes(stats.databaseSize)}" + (stats.databaseLatency?.let { ", query took ${it.inWholeMilliseconds} ms" } ?: ""))
+            if (stats.largestTables.isNotEmpty()) {
+                add("*Largest tables:* " + stats.largestTables.joinToString(", ") { (name, size) -> "`$name` ${formatBytes(size)}" })
+            }
+        }
+
+        val scopes = stats.botScopes
+        val featureLines = SlackScopes.OPTIONAL_BOT_SCOPES.map { (scope, usage) ->
+            val granted = scopes != null && scope in scopes
+            "${if (granted) ":white_check_mark:" else ":heavy_minus_sign:"} `$scope`: $usage"
+        } + listOf(
+            "${if (SharedData.validClientTokens) ":white_check_mark:" else ":heavy_minus_sign:"} client token: app details, commands, configuration changes",
+        )
+
+        SlackManager.publishHomeView(userId) {
+            homeNav(HomeView.SYSTEM, isAdmin, isTeam)
+            header { text("System", true) }
+            context {
+                markdownText("Up for ${formatDuration(stats.uptime)} (started <!date^${stats.startedAt.epochSeconds}^{date_short_pretty} {time}|${stats.startedAt}>), ${stats.javaVersion}. Collected <!date^${stats.collectedAt.epochSeconds}^{time_secs}|${stats.collectedAt}>.")
+            }
+            actions {
+                button {
+                    text("Refresh", true)
+                    actionId("home_system")
+                    value("refresh")
+                }
+            }
+            divider()
+            header { text("Memory", true) }
+            section { markdownText(memoryLines.joinToString("\n")) }
+            header { text("CPU", true) }
+            section { markdownText(cpuLines.joinToString("\n")) }
+            if (stats.jvmFlags.isNotEmpty()) {
+                context { markdownText("JVM flags: `${stats.jvmFlags.joinToString(" ").take(2900)}`") }
+            }
+            header { text("Traffic", true) }
+            section { markdownText(trafficLines.joinToString("\n")) }
+            header { text("Warnings and errors", true) }
+            section {
+                markdownText("*Warnings:* ${stats.warnings15m} in the last 15 minutes, ${stats.warningsTotal} since the start\n" +
+                        "*Errors:* ${stats.errors15m} in the last 15 minutes, ${stats.errorsTotal} since the start")
+            }
+            if (stats.recentLogEntries.isNotEmpty()) {
+                val lines = stats.recentLogEntries.map { entry ->
+                    val emoji = if (entry.level == "ERROR") ":red_circle:" else ":large_yellow_circle:"
+                    val message = entry.message.replace("`", "'").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    "$emoji <!date^${entry.time.epochSeconds}^{date_short} {time_secs}|${entry.time}> `${entry.logger}` $message"
+                }
+                for (chunk in chunkLines(lines)) section { markdownText(chunk) }
+            }
+            header { text("Database", true) }
+            section { markdownText(databaseLines.joinToString("\n")) }
+            header { text("Optional features", true) }
+            section { markdownText(featureLines.joinToString("\n")) }
+            context {
+                markdownText("Missing scopes can be added in the app settings, they are active after the app was reinstalled (checked every 30 minutes, no restart needed).")
             }
         }
     }
