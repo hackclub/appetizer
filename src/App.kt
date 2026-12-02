@@ -16,7 +16,7 @@ import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 import kotlin.system.exitProcess
 import kotlin.time.Clock
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.minutes
 
 // the main class, which is responsibly for starting all other managers
 object App {
@@ -84,6 +84,8 @@ object App {
         }
 
         launch { SettingsManager.run() }
+        launch { SlackScopes.runRefreshLoop() }
+        launch { ReviewAnchorManager.run() }
 
         if (Config.SOCKET_MODE) {
             logger.info("Using socket mode. We recommend using HTTP mode in production.")
@@ -94,9 +96,9 @@ object App {
 
         if (SharedData.validClientTokens) {
             launch {
-                // this is the most CPU intense task on startup, and on startup all things are started
-                // so we delay it
-                delay(30.seconds)
+                // this is the most CPU intense task on startup (it parses a ~4 MB response), so it waits until the
+                // JVM has finished its startup work (with 0.25 CPU the container is throttled otherwise)
+                delay(2.minutes)
                 AppCommandManager.start()
             }
             launch {
@@ -159,7 +161,9 @@ object App {
                     "commands" to "Required for registering and receiving slash commands",
                     "im:write" to "For sending direct messages",
                     "im:read" to "For opening direct messages"
-                )
+                ),
+                optionalScopes = SlackScopes.OPTIONAL_BOT_SCOPES,
+                onScopes = SlackScopes::setBotScopes
             )
         }
 
@@ -281,7 +285,10 @@ object App {
     private suspend fun checkToken(
         token: String,
         requiredScopes: Map<String, String>?,
-        dCookie: String? = null
+        dCookie: String? = null,
+        // scopes some features use, the program works without them
+        optionalScopes: Map<String, String> = emptyMap(),
+        onScopes: (List<String>) -> Unit = {}
     ): JsonObject? {
         val (jsonObject, response) = checkToken(token, dCookie = dCookie) ?: return null
         if (requiredScopes == null) return jsonObject
@@ -291,7 +298,8 @@ object App {
             logger.error("No scope headers found for token $token")
             return null
         }
-        val scopes = scopeHeaders.split(",")
+        val scopes = scopeHeaders.split(",").map { it.trim() }
+        onScopes(scopes)
         val missingScopes = requiredScopes.keys.filter { it !in scopes }
         if (missingScopes.isNotEmpty()) {
             val scopeSummary = missingScopes.joinToString(", ") { scope ->
@@ -300,7 +308,15 @@ object App {
             logger.error("Token ${maskSlackToken(token)} is missing required scopes: $scopeSummary")
             return null
         }
-        val unnecessaryScopes = scopes.filter { it !in requiredScopes }.filter { it != "identify" } // ignore identify, because every user token has it
+        val missingOptional = optionalScopes.keys.filter { it !in scopes }
+        if (missingOptional.isNotEmpty()) {
+            // not a problem, the features that need them are disabled (they are enabled once the app is reinstalled)
+            logger.info("Token ${maskSlackToken(token)} does not have the optional scopes: " +
+                    missingOptional.joinToString(", ") { "$it (${optionalScopes[it]})" })
+        }
+        val unnecessaryScopes = scopes
+            .filter { it !in requiredScopes && it !in optionalScopes }
+            .filter { it != "identify" } // ignore identify, because every user token has it
         if (unnecessaryScopes.isNotEmpty()) {
             logger.warn("Token ${maskSlackToken(token)} " +
                     "has unnecessary scopes: ${unnecessaryScopes.joinToString(", ")}")
