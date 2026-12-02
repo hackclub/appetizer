@@ -3,6 +3,7 @@ package com.fantamomo.slack.approver.manager
 import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.Constants.MARKETPLACE_URL
 import com.fantamomo.slack.approver.data.RateLimits
+import com.fantamomo.slack.approver.data.Settings
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.db.CachedVerificationStatusTable
 import com.fantamomo.slack.approver.db.InstallRequestTable
@@ -50,7 +51,7 @@ object VerificationManager {
     private const val AUTH_EXTERNAL_CHECK = "https://auth.hackclub.com/api/external/check"
     private const val ALT_CHECK = "http://linkbot.kavyansh.org/check"
 
-    private fun altCheckingEnabled() = "true".equals(SettingsManager["alt_checking_enabled"], ignoreCase = true)
+    private fun altCheckingEnabled() = SettingsManager.bool(Settings.ALT_CHECKING)
 
     suspend fun start() {
         while (true) {
