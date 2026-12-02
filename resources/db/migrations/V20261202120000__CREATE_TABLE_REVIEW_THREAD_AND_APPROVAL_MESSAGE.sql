@@ -1,0 +1,17 @@
+CREATE TABLE IF NOT EXISTS review_thread (channel_id VARCHAR(20) NOT NULL, thread_ts VARCHAR(30) NOT NULL, user_id VARCHAR(20) NULL, excerpt VARCHAR(200) NOT NULL, created_at TIMESTAMP NOT NULL, last_activity_at TIMESTAMP NOT NULL, finished_at TIMESTAMP NULL, finished_by VARCHAR(20) NULL, CONSTRAINT pk_review_thread PRIMARY KEY (channel_id, thread_ts));
+CREATE INDEX IF NOT EXISTS review_thread_finished_at ON review_thread (finished_at);
+COMMENT ON COLUMN review_thread.channel_id IS 'The channel of the thread';
+COMMENT ON COLUMN review_thread.thread_ts IS 'The ts of the message which started the thread';
+COMMENT ON COLUMN review_thread.user_id IS 'Who started the thread';
+COMMENT ON COLUMN review_thread.excerpt IS 'The beginning of the message (without mentions), shown in the anchor message';
+COMMENT ON COLUMN review_thread.created_at IS 'When the thread was started';
+COMMENT ON COLUMN review_thread.last_activity_at IS 'When the last reply was written, the thread is finished automatically after some time without a reply';
+COMMENT ON COLUMN review_thread.finished_at IS 'When the thread was marked as finished, null if it is still open';
+COMMENT ON COLUMN review_thread.finished_by IS 'Who marked the thread as finished (AUTO if it was finished automatically)';
+CREATE TABLE IF NOT EXISTS approval_message (request_id VARCHAR(20) PRIMARY KEY, channel_id VARCHAR(20) NOT NULL, message_ts VARCHAR(30) NOT NULL, reaction VARCHAR(50) NULL, updated_at TIMESTAMP NOT NULL);
+CREATE INDEX IF NOT EXISTS approval_message_channel_id_message_ts ON approval_message (channel_id, message_ts);
+COMMENT ON COLUMN approval_message.request_id IS 'The request id';
+COMMENT ON COLUMN approval_message.channel_id IS 'The approvals channel';
+COMMENT ON COLUMN approval_message.message_ts IS 'The ts of the message Slack posted for the request';
+COMMENT ON COLUMN approval_message.reaction IS 'The reaction we added to the message (to remove it when the outcome changes)';
+COMMENT ON COLUMN approval_message.updated_at IS 'When this row was last changed';

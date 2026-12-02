@@ -107,6 +107,8 @@ object DatabaseManager {
                     CustomUserRuleTable,
                     ProtectedAppTable,
                     AppConfigSnapshotTable,
+                    ReviewThreadTable,
+                    ApprovalMessageTable,
                 )
                 MigrationTable.batchInsert(migrationFiles) {
                     this[MigrationTable.migration] = it
