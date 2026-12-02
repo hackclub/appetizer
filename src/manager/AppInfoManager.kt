@@ -11,16 +11,15 @@ import io.ktor.http.*
 import io.ktor.utils.io.*
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 import java.io.EOFException
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 
-// we the following apis to gather as much information as possible
+// we use the following apis to gather as much information as possible
 // 1. https://slack.com/api/apps.profile.get
 // 2. https://slack.com/marketplace/
 // I tried some more, but those two give all required infos
@@ -47,6 +46,16 @@ object AppInfoManager {
 
     private const val COMPONENT_START = """<div data-automount-component=""""
     private const val PROPS_START = """data-automount-props=""""
+
+    // apps slack says do not exist (deleted, or not visible for us anymore). This is a normal answer, not an error,
+    // so callers can check it instead of retrying and logging every time
+    private val notFound = ExpiringCache<String, Boolean>(maxSize = 1_000, defaultTtl = 6.hours)
+
+    // thrown (and caught in this class) when slack says the app does not exist
+    private class AppNotFoundException(appId: String, source: String) : Exception("$source: app $appId not found")
+
+    // true if the last lookup of the app said it does not exist
+    fun isKnownMissing(appId: String): Boolean = notFound[appId] == true
 
     suspend fun getAppInfo(id: String): AppInfo? {
         require(id.isNotBlank()) { "id cannot be blank" }
@@ -77,41 +86,56 @@ object AppInfoManager {
         return fetchDetails(id, onPartDone)
     }
 
+    // the result of one of the two sources
+    private sealed interface Fetched<out T> {
+        data class Ok<T>(val value: T) : Fetched<T>
+        data object NotFound : Fetched<Nothing>
+        data class Failed(val error: Throwable) : Fetched<Nothing>
+    }
+
+    private suspend fun <T> fetch(block: suspend () -> T): Fetched<T> = try {
+        Fetched.Ok(block())
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: AppNotFoundException) {
+        Fetched.NotFound
+    } catch (e: Exception) {
+        Fetched.Failed(e)
+    }
+
     private suspend fun fetchDetails(
         id: String,
         onPartDone: ((part: Part, success: Boolean) -> Unit)? = null
     ): AppMarketplaceDetails? = coroutineScope {
+        // both parts catch their own errors: before, a failed marketplace request threw inside the scope, which
+        // cancelled the profile request too (and logged a JobCancellationException for it)
         val componentsDeferred = async {
-            try {
-                marketplaceData(id).also { onPartDone?.invoke(Part.MARKETPLACE, true) }
-            } catch (e: Exception) {
-                onPartDone?.invoke(Part.MARKETPLACE, false)
-                throw e
-            }
+            fetch { marketplaceData(id) }.also { onPartDone?.invoke(Part.MARKETPLACE, it is Fetched.Ok) }
         }
         val appProfileDeferred = async {
-            runCatching { appProfile(id) }.onFailure {
-                if (it is kotlinx.coroutines.CancellationException) {
-                    currentCoroutineContext().ensureActive()
-                }
-            }.getOrNull().also { onPartDone?.invoke(Part.PROFILE, it != null) }
+            fetch { appProfile(id) }.also { onPartDone?.invoke(Part.PROFILE, it is Fetched.Ok) }
         }
 
-        val components = runCatching { componentsDeferred.await() }.getOrElse {
-            logger.warn("Failed to get marketplace data for $id", it)
-            null
-        }
-        val appProfile = runCatching { appProfileDeferred.await() }.getOrElse {
-            logger.warn("Failed to get app profile for $id", it)
-            null
-        }
+        val components = componentsDeferred.await()
+        val appProfile = appProfileDeferred.await()
 
-        if (components == null && appProfile == null) {
-            logger.warn("Failed to get marketplace data and app profile for $id")
+        if (components is Fetched.Failed) logger.warn("Failed to get the marketplace data of $id: ${components.error.message}")
+        if (appProfile is Fetched.Failed) logger.warn("Failed to get the app profile of $id: ${appProfile.error.message}")
+
+        val componentsValue = (components as? Fetched.Ok)?.value
+        val profileValue = (appProfile as? Fetched.Ok)?.value
+
+        if (componentsValue == null && profileValue == null) {
+            if (components is Fetched.NotFound && appProfile is Fetched.NotFound) {
+                // a deleted app (or one we can not see anymore), that is not a problem
+                notFound[id] = true
+                logger.debug("App {} was not found on the marketplace and by apps.profile.get", id)
+            }
             return@coroutineScope null
         }
+        notFound.remove(id)
 
-        val details = parseDetails(id, components.orEmpty(), appProfile)
+        val details = parseDetails(id, componentsValue.orEmpty(), profileValue)
         cache[id] = details.info
         details
     }
@@ -262,7 +286,13 @@ object AppInfoManager {
             }
             val json = SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
             if (json["ok"]?.jsonPrimitiveOrNull?.booleanOrNull != true) {
-                logger.warn("Failed to get apps.about.info for $id: ${json["error"]?.jsonPrimitiveOrNull?.contentOrNull}")
+                val error = json["error"]?.jsonPrimitiveOrNull?.contentOrNull
+                if (error == "app_not_found") {
+                    // deleted apps (or apps we can not see anymore), that is a normal answer
+                    logger.debug("apps.about.info: app {} not found", id)
+                } else {
+                    logger.warn("Failed to get apps.about.info for $id: $error")
+                }
                 return null
             }
             json
@@ -288,24 +318,20 @@ object AppInfoManager {
             }
         }
 
+        // the caller logs the failure (once, together with the other source)
         if (!response.status.isSuccess()) {
-            logger.error("Failed to get app profile for $id: ${response.status}")
-            throw IllegalStateException("Failed to get app profile for $id: ${response.status}")
+            throw IllegalStateException("apps.profile.get returned ${response.status}")
         }
 
         val responseText = response.bodyAsText()
         val responseJson = SharedData.json.parseToJsonElement(responseText).jsonObject
         if (responseJson["ok"]?.jsonPrimitiveOrNull?.booleanOrNull != true) {
-            logger.error("Failed to get app profile for $id: ${responseJson["error"]?.jsonPrimitiveOrNull?.contentOrNull}")
-            throw IllegalStateException("Failed to get app profile for $id: ${responseJson["error"]?.jsonPrimitiveOrNull?.contentOrNull}")
+            val error = responseJson["error"]?.jsonPrimitiveOrNull?.contentOrNull
+            if (error == "app_not_found") throw AppNotFoundException(id, "apps.profile.get")
+            throw IllegalStateException("apps.profile.get failed: $error")
         }
-        val profile = responseJson["app_profile"]?.jsonObjectOrNull
-        if (profile == null) {
-            logger.error("Failed to get app profile for $id: ${responseJson["error"]?.jsonPrimitiveOrNull?.contentOrNull}")
-            throw IllegalStateException("Failed to get app profile for $id: ${responseJson["error"]?.jsonPrimitiveOrNull?.contentOrNull}")
-        }
-
-        return profile
+        return responseJson["app_profile"]?.jsonObjectOrNull
+            ?: throw IllegalStateException("apps.profile.get returned no app_profile")
     }
 
     private suspend fun marketplaceData(id: String): Map<String, JsonObject> {
@@ -319,9 +345,12 @@ object AppInfoManager {
             }
         }
 
+        if (response.status == HttpStatusCode.NotFound) {
+            // deleted apps, and apps that are not installed or listed anywhere, have no marketplace page
+            throw AppNotFoundException(id, "marketplace")
+        }
         if (!response.status.isSuccess()) {
-            logger.error("Failed to get app info for $id: ${response.status}")
-            throw IllegalStateException("Failed to get app info for $id: ${response.status}")
+            throw IllegalStateException("the marketplace page returned ${response.status}")
         }
 
         val components = mutableMapOf<String, JsonObject>()
@@ -334,9 +363,11 @@ object AppInfoManager {
 
                 val componentName = channel.readUntil('"'.code.toByte(), maxLength = 200) ?: continue
 
-                // The component name is followed by whitespace and data-automount-props.
-                if (!channel.findString(PROPS_START)) {
-                    logger.warn("Missing data-automount-props for component $componentName")
+                // The component name is followed by whitespace and data-automount-props, but some components have no
+                // props (e.g. ModalContainer). The search stops at the end of the tag, before, it continued into the
+                // next component and took its props (and logged a warning at the end of the page)
+                if (!channel.findStringBefore(PROPS_START, '>'.code.toByte())) {
+                    logger.debug("Component {} of {} has no props", componentName, id)
                     continue
                 }
 
@@ -400,6 +431,26 @@ object AppInfoManager {
     private suspend fun ByteReadChannel.skipUntil(delimiter: Byte) {
         while (readByte() != delimiter) {
             // skip
+        }
+    }
+
+    // like findString, but gives up (false) when the stop byte comes first
+    private suspend fun ByteReadChannel.findStringBefore(target: String, stop: Byte): Boolean {
+        var matched = 0
+        while (true) {
+            val byte = try {
+                readByte()
+            } catch (_: EOFException) {
+                return false
+            }
+            if (byte == stop) return false
+            val char = byte.toInt().toChar()
+            if (char == target[matched]) {
+                matched++
+                if (matched == target.length) return true
+            } else {
+                matched = if (char == target[0]) 1 else 0
+            }
         }
     }
 
