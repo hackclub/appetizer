@@ -4,6 +4,7 @@ import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.Constants
 import com.fantamomo.slack.approver.data.Constants.BULLET
 import com.fantamomo.slack.approver.data.Constants.MARKETPLACE_URL
+import com.fantamomo.slack.approver.data.Settings
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.manager.SettingsManager
 import com.fantamomo.slack.approver.model.*
@@ -370,8 +371,8 @@ object AppInfoViews {
 
     // ---- info ----
 
-    fun isUninstallEnabled() = "true".equals(SettingsManager["modal_uninstall_enabled"], ignoreCase = true)
-    fun isRestrictEnabled() = "true".equals(SettingsManager["modal_restrict_enabled"], ignoreCase = true)
+    fun isUninstallEnabled() = SettingsManager.bool(Settings.MODAL_UNINSTALL)
+    fun isRestrictEnabled() = SettingsManager.bool(Settings.MODAL_RESTRICT)
 
     // ---- modals ----
 
