@@ -36,4 +36,15 @@ USER 65532:65532
 
 EXPOSE 80
 
+# The container has little CPU (0.25), so most of the CPU at startup goes into the JIT compilers and the GC threads,
+# and the container gets throttled. These flags reduce that:
+# - SerialGC: no parallel GC threads (the heap is small, the pauses are short)
+# - TieredStopAtLevel=1: only the fast C1 compiler (much less compile work, plenty fast for this workload)
+# - AutoCreateSharedArchive: stores the loaded classes in a CDS archive on the first start, later starts (and
+#   restarts of the container) load them from there instead of parsing and verifying them again
+# - MaxRAMPercentage: a heap of ~280 MB of the 512 MB limit (instead of 128 MB), so the GC runs less often; the rest
+#   is left for metaspace, code cache, threads and direct buffers
+# The JVM reads JAVA_TOOL_OPTIONS itself (the runtime image has no shell), set it to override the flags.
+ENV JAVA_TOOL_OPTIONS="-XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:MaxRAMPercentage=55 -XX:ReservedCodeCacheSize=48m -XX:+ExitOnOutOfMemoryError -Xss512k -XX:+AutoCreateSharedArchive -XX:SharedArchiveFile=/tmp/app-cds.jsa"
+
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]
