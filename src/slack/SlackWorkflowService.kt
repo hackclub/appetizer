@@ -7,6 +7,7 @@ import com.fantamomo.slack.approver.data.Constants.MARKETPLACE_URL
 import com.fantamomo.slack.approver.data.Settings
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.decision.DecisionContext
+import com.fantamomo.slack.approver.decision.ScopePolicy
 import com.fantamomo.slack.approver.manager.*
 import com.fantamomo.slack.approver.model.*
 import com.fantamomo.slack.approver.utils.ExpiringCache
@@ -1502,120 +1503,184 @@ object SlackWorkflowService {
     private suspend fun publishInfoHome(userId: String, isAdmin: Boolean, isTeam: Boolean) {
         val isVerified = VerificationManager.isVerified(userId)
         val rules = InstallRequestRepository.getScopeRules()
-            .filter { it.enabled }
-            .sortedWith(ScopeRulePrecedenceComparator)
-
-        data class ScopeRuleGroup(val action: RuleAction, val emoji: String, val title: String, val description: String)
-
-        val groups = listOf(
-            ScopeRuleGroup(
-                RuleAction.ALLOW,
-                "white_check_mark",
-                "Allowed",
-                "Apps that only request these scopes are approved automatically."
-            ),
-            ScopeRuleGroup(
-                RuleAction.REVIEW,
-                "hourglass_flowing_sand",
-                "Needs manual review",
-                "Apps requesting these scopes are sent to the approval team."
-            ),
-            ScopeRuleGroup(
-                RuleAction.BLOCK,
-                "no_entry_sign",
-                "Declined",
-                "Apps requesting these scopes are declined automatically. You can still ask for a manual review."
-            ),
-        )
+        val entries = ScopePolicy.resolve(SlackScopeCatalog.all(), rules, isVerified)
+        val byOutcome = entries.groupBy { it.outcome }
+        val blocked = byOutcome[ScopePolicy.Outcome.BLOCKED].orEmpty()
+        val review = byOutcome[ScopePolicy.Outcome.REVIEW].orEmpty()
+        val allowed = byOutcome[ScopePolicy.Outcome.ALLOWED].orEmpty()
 
         SlackManager.publishHomeView(userId) {
             homeNav(HomeView.INFO, isAdmin, isTeam)
             header {
                 text("Scope Policy", true)
             }
-            richText {
-                richTextSection {
-                    text("Every installation request is checked against the rules below before a person looks at it.")
-                    text("\n")
-                    text("Your account: ", style = TextStyle(bold = true))
-                    if (isVerified) {
-                        text("verified")
-                    } else {
-                        text("not verified (")
-                        link("https://auth.hackclub.com", "verify here")
-                        text("). Rules marked ")
-                        text("unverified users", style = TextStyle(italic = true))
-                        text(" or ")
-                        text("everyone", style = TextStyle(italic = true))
-                        text(" are the ones that apply to you.")
-                    }
-                }
+            section {
+                markdownText(
+                    "Apps ask for *scopes* (permissions) when you request them. This page shows what happens to each scope:\n" +
+                            "$BULLET If an app asks for a *blocked* scope, the request is declined.\n" +
+                            "$BULLET Otherwise, if it asks for a scope that *needs review*, the approval team decides by hand.\n" +
+                            "$BULLET If all its scopes are *allowed*, the app is approved automatically.\n" +
+                            "Questions? Ask in *#fire-dept*."
+                )
             }
             context {
                 markdownText(
-                    "If several rules match a scope, the most specific one wins. " +
-                            "Scopes without a matching rule are approved for verified users; unverified users need a manual review."
+                    if (isVerified) "Your account is *verified*, this is the policy for verified members."
+                    else "Your account is *not verified* (<https://auth.hackclub.com|verify here>), this is the policy " +
+                            "for unverified members. Verified members can get more scopes without a review."
                 )
             }
-            val catchAll =
-                rules.filter { it.pattern == "*" && it.scopeType == ScopeType.BOTH && it.userTarget == RuleUserTarget.ALL }
-                    .sortedByDescending { it.action }
-            if (catchAll.isNotEmpty()) {
-                val action = catchAll.first().action
-                richText {
-                    richTextSection {
-                        text("There is a catch-all rule. That means if none of the other rules match, ")
-                        text(
-                            when (action) {
-                                RuleAction.ALLOW -> "it will be approved."
-                                RuleAction.REVIEW -> "it will need a manual review."
-                                RuleAction.BLOCK -> "it will be blocked."
-                            }, style = TextStyle(italic = true)
-                        )
-                    }
-                }
-            }
-            divider()
 
-            for ((action, _, title, explanation) in groups) {
-                val groupRules = rules.filter { it.action == action }
-                header {
-                    text(title, true)
-                }
-                context {
-                    markdownText(explanation)
-                }
-                if (groupRules.isEmpty()) {
-                    richText {
-                        richTextSection {
-                            text("No rules.", style = TextStyle(italic = true))
-                        }
-                    }
-                } else {
-                    richText {
-                        richTextList {
-                            style(ListStyle.BULLET)
-                            for (rule in groupRules) {
-                                richTextSection {
-                                    text(rule.pattern, style = TextStyle(code = true))
-                                    text("  ")
-                                    tag(targetLabel(rule.userTarget), targetColor(rule.userTarget))
-                                    text(", ")
-                                    text(typeLabel(rule.scopeType))
-                                    if (rule.pattern == "*" && rule.userTarget == RuleUserTarget.ALL && rule.scopeType == ScopeType.BOTH) {
-                                        text(" (this is the catch all rule)")
-                                    }
-                                    if (!rule.publicDescription.isNullOrBlank()) {
-                                        text("\n${rule.publicDescription}", style = TextStyle(italic = true))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                divider()
+            policySection(
+                emoji = "no_entry_sign",
+                title = "Blocked",
+                explanation = "Apps that ask for any of these scopes are declined automatically.",
+                entries = blocked,
+                otherLabel = "Other scopes",
+            )
+            policySection(
+                emoji = "hourglass_flowing_sand",
+                title = "Needs review",
+                explanation = "Apps that ask for any of these scopes are sent to the approval team. You get a DM once " +
+                        "they have decided.",
+                entries = review,
+                otherLabel = "Other scopes",
+            )
+
+            // the allowed list is long, so it is a compact list of names (only rules with a public description are shown)
+            divider()
+            header {
+                text(":white_check_mark: Allowed (${allowed.size})", true)
+            }
+            context {
+                markdownText(
+                    "Apps that only ask for allowed scopes are approved automatically. If an app also asks for a " +
+                            "blocked scope or one that needs review, the whole request is handled as described above."
+                )
+            }
+            val describedRules = allowed.mapNotNull { it.rule }
+                .filter { !it.publicDescription.isNullOrBlank() }
+                .distinctBy { it.id }
+            val ruleLines = describedRules.map { rule -> policyRuleLine(rule, allowed.filter { it.rule?.id == rule.id }) }
+            for (chunk in chunkLines(ruleLines)) {
+                section { markdownText(chunk) }
+            }
+            if (allowed.isEmpty()) {
+                section { markdownText("_No scopes._") }
+            }
+            for (chunk in chunkJoined(allowed.sortedBy { it.scope.name }.map { policyScopeName(it) })) {
+                section { markdownText(chunk) }
+            }
+
+            divider()
+            context {
+                val fetched = SlackScopeCatalog.fetchedAt?.let { " (${it.toString().substringBefore('T')})" } ?: ""
+                markdownText(
+                    "Based on ${SlackScopeCatalog.size} Slack scopes from the ${SlackScopeCatalog.source.label}$fetched. " +
+                            "Apps can also be declined for other reasons, e.g. a slash command that is already in use."
+                )
             }
         }
+    }
+
+    // a section of the Scope Policy tab with all its scopes
+    private fun LayoutBlockDsl.policySection(
+        emoji: String,
+        title: String,
+        explanation: String,
+        entries: List<ScopePolicy.Entry>,
+        otherLabel: String,
+    ) {
+        divider()
+        header {
+            text(":$emoji: $title (${entries.size})", true)
+        }
+        context {
+            markdownText(explanation)
+        }
+        if (entries.isEmpty()) {
+            section { markdownText("_No scopes._") }
+            return
+        }
+        for (chunk in chunkLines(policyLines(entries, otherLabel))) {
+            section { markdownText(chunk) }
+        }
+    }
+
+    // the lines of a Scope Policy section: first the scopes of every rule (with its public description), then the
+    // scopes without a rule (families like admin.* are collapsed into one line)
+    private fun policyLines(entries: List<ScopePolicy.Entry>, otherLabel: String): List<String> {
+        val lines = mutableListOf<String>()
+
+        val byRule = entries.filter { it.rule != null }.groupBy { it.rule!!.id }
+        val ruleOrder = byRule.values.map { it.first().rule!! }.sortedWith(ScopeRulePrecedenceComparator)
+        for (rule in ruleOrder) lines += policyRuleLine(rule, byRule.getValue(rule.id))
+
+        val (unverified, rest) = entries.filter { it.rule == null }.partition { it.needsVerification }
+
+        // a whole family of scopes (e.g. all admin scopes) is shown as one line
+        val all = SlackScopeCatalog.all()
+        val remaining = rest.toMutableList()
+        val families = rest.filter { it.tokenType == null }.groupBy { scopeFamily(it.scope.name) }
+        for ((family, members) in families.entries.sortedBy { it.key }) {
+            if (members.size < 4) continue
+            val familySize = all.count { scopeFamily(it.name) == family }
+            if (members.size != familySize) continue
+            remaining -= members.toSet()
+            val withBase = members.any { it.scope.name == family }
+            lines += "$BULLET ${if (withBase) "`$family` and " else ""}all `$family.*` scopes (${members.size})"
+        }
+        if (remaining.isNotEmpty()) {
+            val label = if (lines.isEmpty()) "" else "$otherLabel: "
+            lines += "$BULLET $label${policyScopeNames(remaining)}"
+        }
+        if (unverified.isNotEmpty()) {
+            lines += "$BULLET Need a verified account: ${policyScopeNames(unverified)}"
+        }
+        return lines
+    }
+
+    private fun policyRuleLine(rule: ScopeRule, entries: List<ScopePolicy.Entry>): String {
+        val scopes = when {
+            rule.matcher is ScopeMatcher.DirectScopeMatcher -> policyScopeNames(entries)
+            // a prefix speaks for itself, the scopes are not listed if there are too many
+            rule.matcher is ScopeMatcher.PrefixScopeMatcher && entries.size > 6 ->
+                "`${rule.pattern}` (${entries.size} scopes)"
+
+            else -> "`${rule.pattern}`: ${policyScopeNames(entries)}"
+        }
+        val description = rule.publicDescription?.takeIf { it.isNotBlank() }
+            ?.let { "\n      _${escapeMrkdwn(it.trim().replace('\n', ' ').take(300))}_" } ?: ""
+        return "$BULLET $scopes$description"
+    }
+
+    private fun policyScopeNames(entries: List<ScopePolicy.Entry>): String =
+        entries.sortedBy { it.scope.name }.joinToString(", ") { policyScopeName(it) }
+
+    private fun policyScopeName(entry: ScopePolicy.Entry): String =
+        "`${entry.scope.name}`" + (entry.tokenType?.let { " ($it)" } ?: "")
+
+    // admin.apps:read -> admin, links.embed:write -> links, chat:write -> chat
+    private fun scopeFamily(name: String): String = name.substringBefore(':').substringBefore('.')
+
+    private fun escapeMrkdwn(text: String): String =
+        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    // joins the items with ", " into texts of at most maxChars characters (for long lists in mrkdwn texts)
+    private fun chunkJoined(items: List<String>, maxChars: Int = 2800): List<String> {
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+        for (item in items) {
+            val safeItem = item.take(maxChars)
+            if (current.isNotEmpty() && current.length + safeItem.length + 2 > maxChars) {
+                chunks += current.toString()
+                current.clear()
+            }
+            if (current.isNotEmpty()) current.append(", ")
+            current.append(safeItem)
+        }
+        if (current.isNotEmpty()) chunks += current.toString()
+        return chunks
     }
 
     private fun formatBytes(bytes: Long?): String = when {
@@ -1895,12 +1960,13 @@ object SlackWorkflowService {
         val description = rule.description?.takeIf { it.isNotBlank() }?.let { "\n_${it.take(150)}_" } ?: ""
         val publicDescription =
             rule.publicDescription?.takeIf { it.isNotBlank() }?.let { "\nPublic Description: _${it.take(150)}_" } ?: ""
+        val warning = patternWarning(rule.pattern, rule.scopeType)
 
         // sadly we are not able to use richText here (which would be very nice, due the tag element),
         // because the accessory only works in section blocks
 
         section {
-            markdownText("$title\n$details$description$publicDescription")
+            markdownText("$title\n$details$description$publicDescription$warning")
             accessory {
                 overflowMenu {
                     actionId("admin_rule_menu")
@@ -1952,9 +2018,10 @@ object SlackWorkflowService {
         val details = "${typeLabel(rule.scopeType)} $BULLET #${rule.id}" +
                 (rule.updatedBy?.let { " $BULLET last changed by <@$it>" } ?: "")
         val description = rule.description?.takeIf { it.isNotBlank() }?.let { "\n_${it.take(150)}_" } ?: ""
+        val warning = patternWarning(rule.pattern, rule.scopeType)
 
         section {
-            markdownText("$title\n$details$description")
+            markdownText("$title\n$details$description$warning")
             accessory {
                 overflowMenu {
                     actionId("admin_user_rule_menu")
@@ -1975,6 +2042,12 @@ object SlackWorkflowService {
                 }
             }
         }
+    }
+
+    // a warning for the admin rule lists if a rule pattern matches no known Slack scope (the rule never applies)
+    private fun patternWarning(pattern: String, scopeType: ScopeType): String {
+        val problem = SlackScopeCatalog.validatePattern(pattern, scopeType) ?: return ""
+        return "\n:warning: ${escapeMrkdwn(problem.message)}"
     }
 
     private enum class RuleState { APPLIED, OVERRIDDEN, INACTIVE }
@@ -2641,7 +2714,8 @@ object SlackWorkflowService {
                     placeholder = "e.g. chat:write, admin:*, *, /^users:.*/",
                     initial = rule?.pattern
                 ),
-                hint = "Exact scope name, a * wildcard, or a regular expression wrapped in slashes."
+                hint = "Exact scope name, a * wildcard, or a regular expression wrapped in slashes. " +
+                        "The pattern must match at least one known Slack scope."
             ),
             inputBlock(
                 blockId = "action_block",

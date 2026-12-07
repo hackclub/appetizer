@@ -6,20 +6,77 @@ import com.fantamomo.slack.approver.manager.ReviewAnchorManager
 import com.fantamomo.slack.approver.manager.CommandManager
 import com.fantamomo.slack.approver.manager.InstallRequestRepository
 import com.fantamomo.slack.approver.manager.SlackManager
+import com.fantamomo.slack.approver.manager.SlackScopeCatalog
 import com.fantamomo.slack.approver.manager.VerificationManager
 import com.fantamomo.slack.approver.model.*
 import com.fantamomo.slack.approver.slack.appinfo.AppInfoHandler
 import com.fantamomo.slack.approver.slack.appinfo.AppInfoViews
 import com.fantamomo.slack.approver.slack.appinfo.AppLookup
+import com.fantamomo.slack.approver.utils.ExpiringCache
 import io.ktor.http.*
 import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
+import kotlin.time.Duration.Companion.minutes
 
 // handler for managing interactions from slack and response to them
 object SlackInteractionHandler {
     private val logger = LoggerFactory.getLogger(SlackInteractionHandler::class.java)
 
     fun isAdmin(userId: String): Boolean = userId in Config.ADMIN_USERS
+
+    // the rule patterns an admin was warned about (they match no known scope), submitting the same pattern again
+    // saves it anyway (Slack may have added a scope that is not in our list yet)
+    private val patternWarnings = ExpiringCache<String, String>(maxSize = 200, defaultTtl = 10.minutes)
+
+    // Checks a view submission before Slack gets its answer, which is the only moment errors can be shown on the
+    // inputs of a modal. Returns the response for Slack (response_action: errors), or null if the submission is
+    // fine and is handled as usual. Must be fast (Slack waits at most 3 seconds) and does no I/O.
+    fun validateViewSubmission(payload: String): JsonObject? = try {
+        validateViewSubmission(Json.parseToJsonElement(payload).jsonObject)
+    } catch (e: Exception) {
+        logger.warn("Could not validate view submission", e)
+        null
+    }
+
+    fun validateViewSubmission(payload: JsonObject): JsonObject? {
+        try {
+            if (payload["type"]?.jsonPrimitive?.contentOrNull != "view_submission") return null
+            val view = payload["view"] as? JsonObject ?: return null
+            val callbackId = view["callback_id"]?.jsonPrimitive?.contentOrNull ?: return null
+            if (callbackId != "modal_scope_rule_submit" && callbackId != "modal_user_rule_submit") return null
+            val userId = (payload["user"] as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull ?: return null
+            if (!isAdmin(userId)) return null
+
+            val values = view["state"]?.jsonObject?.get("values") as? JsonObject
+            val raw = extractInputValue(values, "pattern_block", "pattern_input")?.trim()
+            // user rules use * for an empty pattern
+            val pattern = if (raw.isNullOrEmpty() && callbackId == "modal_user_rule_submit") "*" else raw.orEmpty()
+            val scopeType = extractSelectedOption(values, "scope_type_block", "scope_type_input")
+                ?.let { runCatching { ScopeType.valueOf(it) }.getOrNull() } ?: ScopeType.BOTH
+
+            val problem = SlackScopeCatalog.validatePattern(pattern, scopeType) ?: return null
+            val key = "$userId:$callbackId"
+            if (!problem.invalid) {
+                // the second submission of the same pattern is saved anyway
+                if (patternWarnings[key] == "$pattern|$scopeType") {
+                    patternWarnings.remove(key)
+                    logger.info("User $userId saves the pattern $pattern although it matches no known scope")
+                    return null
+                }
+                patternWarnings[key] = "$pattern|$scopeType"
+            }
+            val message = if (problem.invalid) problem.message else "${problem.message} Submit again to save it anyway."
+            return buildJsonObject {
+                put("response_action", "errors")
+                putJsonObject("errors") {
+                    put("pattern_block", message)
+                }
+            }
+        } catch (e: Exception) {
+            logger.warn("Could not validate view submission", e)
+            return null
+        }
+    }
 
     suspend fun handlePayload(payloadJsonString: String, type: String? = null) {
         val element = Json.parseToJsonElement(payloadJsonString)
@@ -1205,6 +1262,11 @@ object SlackInteractionHandler {
         val pattern = extractInputValue(values, "pattern_block", "pattern_input")?.trim()
         if (pattern.isNullOrBlank()) {
             logger.warn("Scope rule submission missing pattern")
+            return
+        }
+        // an invalid regex can not be stored (validateViewSubmission already showed the error in the modal)
+        if (runCatching { ScopeMatcher.fromString(pattern) }.isFailure) {
+            logger.warn("Scope rule submission by $userId has an invalid pattern: $pattern")
             return
         }
 

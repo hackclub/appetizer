@@ -384,8 +384,17 @@ object DecisionEngine {
         scopeName: String,
         tokenType: String,
         isVerified: Boolean = context.isUserVerified
+    ): ScopeRule? = findScopeRule(context.scopeRules, scopeName, tokenType, isVerified)
+
+    // the scope rule with the highest precedence, or null if no scope rule matches
+    // (also used by the public Scope Policy tab, so it shows exactly what the decision would be)
+    fun findScopeRule(
+        rules: List<ScopeRule>,
+        scopeName: String,
+        tokenType: String,
+        isVerified: Boolean
     ): ScopeRule? =
-        context.scopeRules
+        rules
             .filter { rule -> rule.matches(scopeName, tokenType, isVerified) }
             .minWithOrNull(ScopeRulePrecedenceComparator)
 }

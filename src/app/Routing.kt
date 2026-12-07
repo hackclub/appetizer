@@ -148,6 +148,12 @@ private suspend fun handleSlackEndpoint(
 
         if (!payload.isNullOrBlank()) {
             Metrics.incomingSlack.increment()
+            // errors in a modal (e.g. a rule pattern that matches no scope) can only be shown in the direct response
+            val validation = SlackInteractionHandler.validateViewSubmission(payload)
+            if (validation != null) {
+                call.respondText(validation.toString(), ContentType.Application.Json)
+                return
+            }
             call.respond(HttpStatusCode.OK)
 
             scope.launch {
@@ -247,6 +253,11 @@ private suspend fun handleSlackEndpoint(
 
         "block_actions", "view_submission" -> {
             Metrics.incomingSlack.increment()
+            val validation = SlackInteractionHandler.validateViewSubmission(body)
+            if (validation != null) {
+                call.respondText(validation.toString(), ContentType.Application.Json)
+                return
+            }
             call.respond(HttpStatusCode.OK)
 
             scope.launch {

@@ -85,6 +85,8 @@ object App {
 
         launch { SettingsManager.run() }
         launch { SlackScopes.runRefreshLoop() }
+        // the list of all Slack scopes (Scope Policy tab, rule validation), the bundled list is used until it is loaded
+        launch { SlackScopeCatalog.load() }
         launch { ReviewAnchorManager.run() }
 
         if (Config.SOCKET_MODE) {

@@ -942,9 +942,15 @@ object SlackManager {
             return
         }
 
+        // errors in a modal (e.g. a rule pattern that matches no scope) can only be shown with the ACK
+        val validation = if (type == "interactive") {
+            (json["payload"] as? JsonObject)?.let { SlackInteractionHandler.validateViewSubmission(it) }
+        } else null
+
         try {
             val ack = buildJsonObject {
                 put("envelope_id", envelopeId)
+                if (validation != null) put("payload", validation)
             }
 
             session.send(Frame.Text(SharedData.json.encodeToString(ack)))
@@ -952,6 +958,9 @@ object SlackManager {
             logger.error("Failed to ACK Slack envelope $envelopeId", e)
             return
         }
+
+        // the submission was rejected, the modal stays open with the errors
+        if (validation != null) return
 
         scope.launch(Dispatchers.Default) {
             try {
