@@ -6,7 +6,7 @@ import com.fantamomo.slack.approver.model.*
 //
 // It follows these rules:
 // 1. If Slack has already resolved the request through automation, we cannot do anything
-// 2. If the application is restricted, the request is denied.
+// 2. If an app restriction blocks this request, the request is denied.
 // 3. If the request is for an enterprise-wide installation, the request is denied and requires manual approval.
 // 4. If an identical request (with the same scopes) was previously denied and has not been undone, the request is denied again.
 // 5. If the application requests a command that is already registered by another application, the request is denied.
@@ -108,7 +108,7 @@ object DecisionEngine {
             )
         }
 
-        // 2. if the app is restricted, deny the request
+        // 2. permanent restrictions block all requests. slack gates new requests for scope-based restrictions.
         if (context.isAppRestricted) {
             return DecisionResult(
                 status = RequestStatus.DENIED,

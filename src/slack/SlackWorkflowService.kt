@@ -477,7 +477,7 @@ object SlackWorkflowService {
                         if (decision.shownRestrictedScopes.isNotEmpty()) {
                             richTextSection {
                                 text("Restricted scopes: ", style = TextStyle(bold = true))
-                                for ((index, scope) in decision.shownRestrictedScopes.withIndex()) {
+                                for ([index, scope] in decision.shownRestrictedScopes.withIndex()) {
                                     if (index != 0) text(", ")
                                     text(scope, style = TextStyle(code = true))
                                 }
@@ -487,7 +487,7 @@ object SlackWorkflowService {
                             richTextSection {
                                 text("Only optional scopes need a review: ", style = TextStyle(bold = true))
                                 text("the requester can continue without ")
-                                for ((index, scope) in decision.optionalReviewScopes.withIndex()) {
+                                for ([index, scope] in decision.optionalReviewScopes.withIndex()) {
                                     if (index != 0) text(", ")
                                     text(scope.name, style = TextStyle(code = true))
                                     text(" (${scope.tokenType})")
@@ -509,7 +509,8 @@ object SlackWorkflowService {
         resolution: RequestDecision?,
         reason: RequestDecisionReason?,
         resolvedBy: String?,
-        resolutionMessage: String?
+        resolutionMessage: String?,
+        restrictionType: AppRestrictionType? = null,
     ) {
         val reviewTs = record.reviewMessageTs ?: return
         val appUrl = record.appUrl
@@ -538,11 +539,15 @@ object SlackWorkflowService {
                         text(" ")
                         tag(statusLabel(status, resolution), statusColor(status, resolution))
                     }
+                    if (restrictionType != null) {
+                        text("\nRestriction type: ", style = TextStyle(bold = true))
+                        text(restrictionType.label)
+                    }
                     text("\nReason: ", style = TextStyle(bold = true))
                     addReason(reason, resolutionMessage, resolvedBy)
                     if (status == RequestStatus.APPROVED && record.excludedScopes.isNotEmpty()) {
                         text("\nNot granted: ", style = TextStyle(bold = true))
-                        for ((index, scope) in record.excludedScopes.withIndex()) {
+                        for ([index, scope] in record.excludedScopes.withIndex()) {
                             if (index != 0) text(", ")
                             text(scope.name, style = TextStyle(code = true))
                             text(" (${scope.tokenType})")
@@ -1242,7 +1247,8 @@ object SlackWorkflowService {
         userId: String,
         actorId: String,
         appId: String,
-        action: RequestDecision
+        action: RequestDecision,
+        restrictionType: AppRestrictionType? = null,
     ) {
         val app = if (appId.startsWith('A')) "<$MARKETPLACE_URL$appId|$appName>" else "`$appName`"
         val user = "<@$userId>"
@@ -1251,7 +1257,7 @@ object SlackWorkflowService {
         val text = when (action) {
             RequestDecision.APPROVED -> ":white_check_mark: $app requested by $user was approved by $actor."
             RequestDecision.DENIED -> ":no_entry_sign: $app requested by $user was denied by $actor."
-            RequestDecision.RESTRICTED -> ":lock: $app was restricted by $actor."
+            RequestDecision.RESTRICTED -> ":lock: ${(restrictionType ?: AppRestrictionType.PERMANENT).label} applied to $app by $actor."
             RequestDecision.WITHDRAWN -> ":outbox_tray: $app request was withdrawn by $user."
             RequestDecision.UNDONE -> ":leftwards_arrow_with_hook: Resolution for $app requested by $user was undone by $actor."
         }
@@ -1616,7 +1622,7 @@ object SlackWorkflowService {
         val ruleOrder = byRule.values.map { it.first().rule!! }.sortedWith(ScopeRulePrecedenceComparator)
         for (rule in ruleOrder) lines += policyRuleLine(rule, byRule.getValue(rule.id))
 
-        val (unverified, rest) = entries.filter { it.rule == null }.partition { it.needsVerification }
+        val [unverified, rest] = entries.filter { it.rule == null }.partition { it.needsVerification }
 
         // a whole family of scopes (e.g. all admin scopes) is shown as one line
         val all = SlackScopeCatalog.all()
@@ -1749,7 +1755,7 @@ object SlackWorkflowService {
         val databaseLines = buildList {
             add("*Size:* ${formatBytes(stats.databaseSize)}" + (stats.databaseLatency?.let { ", query took ${it.inWholeMilliseconds} ms" } ?: ""))
             if (stats.largestTables.isNotEmpty()) {
-                add("*Largest tables:* " + stats.largestTables.joinToString(", ") { (name, size) -> "`$name` ${formatBytes(size)}" })
+                add("*Largest tables:* " + stats.largestTables.joinToString(", ") { [name, size] -> "`$name` ${formatBytes(size)}" })
             }
         }
 
@@ -1831,7 +1837,7 @@ object SlackWorkflowService {
                     if (members.isEmpty()) {
                         text("No team members yet.", style = TextStyle(italic = true))
                     } else {
-                        for ((index, member) in members.withIndex()) {
+                        for ([index, member] in members.withIndex()) {
                             if (index > 0) {
                                 text(", ")
                             }
@@ -1940,7 +1946,7 @@ object SlackWorkflowService {
                     markdownText("*No scope rules configured yet.* Use *Add Rule* to create the first one.")
                 }
             } else {
-                for ((index, rule) in sortedRules.take(MAX_ADMIN_RULES_SHOWN).withIndex()) {
+                for ([index, rule] in sortedRules.take(MAX_ADMIN_RULES_SHOWN).withIndex()) {
                     if (index != 0 || test == null) divider()
                     adminRuleEntry(rule)
                 }
@@ -2107,7 +2113,7 @@ object SlackWorkflowService {
 //        }"
 
     private fun LayoutBlockDsl.scopeTestPanel(test: ScopeTestInput, rules: List<ScopeRule>) {
-        val (winner, evaluations) = evaluateScope(rules, test.scope, test.tokenType, test.verified)
+        val [winner, evaluations] = evaluateScope(rules, test.scope, test.tokenType, test.verified)
         val tokenText = if (test.tokenType.equals("user", true)) "user" else "bot"
 
         divider()
@@ -2394,7 +2400,7 @@ object SlackWorkflowService {
 
         if (required.isNotEmpty()) {
             val lines = required.map { "$BULLET `${it.name}` (${it.tokenType})" }
-            for ((index, chunk) in chunkLines(lines).withIndex()) {
+            for ([index, chunk] in chunkLines(lines).withIndex()) {
                 blocks += section((if (index == 0) "*Required scopes* (always granted):\n" else "") + chunk)
             }
         }
@@ -2402,7 +2408,7 @@ object SlackWorkflowService {
         if (optional.isNotEmpty()) {
             blocks += JsonObject().apply { addProperty("type", "divider") }
             // checkboxes can have at most 10 options
-            for ((index, chunk) in optional.chunked(10).withIndex()) {
+            for ([index, chunk] in optional.chunked(10).withIndex()) {
                 val options = chunk.map { scope ->
                     JsonObject().apply {
                         add("text", JsonObject().apply {
@@ -2544,7 +2550,8 @@ object SlackWorkflowService {
         title: String,
         callbackId: String,
         requestId: String,
-        submitLabel: String = "Submit"
+        submitLabel: String = "Submit",
+        includeRestrictionType: Boolean = false,
     ): JsonObject {
         val view = JsonObject()
         view.addProperty("type", "modal")
@@ -2595,6 +2602,7 @@ object SlackWorkflowService {
         elementObj.add("placeholder", placeholderObj)
 
         inputBlock.add("element", elementObj)
+        if (includeRestrictionType) blocks.add(RestrictionInput.block())
         blocks.add(inputBlock)
         view.add("blocks", blocks)
 
@@ -2625,10 +2633,10 @@ object SlackWorkflowService {
             addProperty("type", "static_select")
             addProperty("action_id", actionId)
             val array = JsonArray()
-            for ((label, value) in options) array.add(optionObject(label, value))
+            for ([label, value] in options) array.add(optionObject(label, value))
             add("options", array)
-            val initial = options.firstOrNull { it.second == selected } ?: options.first()
-            add("initial_option", optionObject(initial.first, initial.second))
+            (val first, val second) = options.firstOrNull { it.second == selected } ?: options.first()
+            add("initial_option", optionObject(first, second))
         }
 
     private fun inputBlock(

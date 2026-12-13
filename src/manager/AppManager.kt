@@ -275,7 +275,8 @@ object AppManager {
         val verificationInfo = VerificationManager.getVerificationInfo(request.user.id)
         val scopeRules = InstallRequestRepository.getScopeRules()
         val userRules = InstallRequestRepository.getCustomUserRules(request.user.id)
-        val isAppRestricted = InstallRequestRepository.isAppRestricted(request.app.id)
+        val isAppRestricted = InstallRequestRepository.getAppRestriction(request.app.id)
+            ?.blocksRequest(request.dateCreated) == true
         val isAppProtected = InstallRequestRepository.isAppProtected(request.app.id)
         val previousRequests =
             InstallRequestRepository.findPreviousRequests(request.app.id, request.user.id, request.id)

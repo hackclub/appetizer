@@ -9,6 +9,7 @@ data class DecisionContext(
     val scopeRules: List<ScopeRule> = emptyList(),
     // the custom rules of the requesting user, they take precedence over the scope rules
     val userRules: List<CustomUserRule> = emptyList(),
+    // whether the app restriction blocks this particular request.
     val isAppRestricted: Boolean,
     // protected apps are never approved automatically, only admins can approve them
     val isAppProtected: Boolean = false,

@@ -353,7 +353,7 @@ object App {
                     // but the cookie function which we use to pass the cookie to the server, also encodes it,
                     // so now it is encoded two times and the server will reject it,
                     // for that reason we try again with the raw Cookie header
-                    return checkToken(token, dCookie = null, rawTry = true)
+                    return checkToken(token, dCookie = dCookie, rawTry = true)
                 }
                 logger.error("Failed to check token ${maskSlackToken(token)}: ${error ?: jsonObject}")
                 return null

@@ -18,4 +18,10 @@ data class AppRestrictionInfo(
     val restrictedBy: String,
     val restrictedAt: Instant,
     val reason: String?,
-)
+    val type: AppRestrictionType = AppRestrictionType.PERMANENT,
+) {
+    // Slack allows new requests after scopes change. Pending requests created before
+    // the restriction may still be processed locally, so keep blocking those.
+    fun blocksRequest(requestedAt: Long): Boolean =
+        type == AppRestrictionType.PERMANENT || requestedAt < restrictedAt.epochSeconds
+}

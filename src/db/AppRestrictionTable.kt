@@ -1,5 +1,7 @@
 package com.fantamomo.slack.approver.db
 
+import com.fantamomo.slack.approver.model.AppRestrictionType
+import com.fantamomo.slack.approver.utils.enumerationByDynamicName
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.datetime.timestamp
 
@@ -19,6 +21,8 @@ object AppRestrictionTable : Table("app_restriction") {
     val deleted = bool("deleted")
         .default(false)
         .comment("If the restricting is deleted")
+    val restrictionType = enumerationByDynamicName<AppRestrictionType>("restriction_type")
+        .default(AppRestrictionType.PERMANENT)
 
     override val primaryKey = PrimaryKey(appId)
 }

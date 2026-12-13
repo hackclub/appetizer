@@ -8,6 +8,7 @@ import com.fantamomo.slack.approver.data.Settings
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.manager.SettingsManager
 import com.fantamomo.slack.approver.model.*
+import com.fantamomo.slack.approver.slack.RestrictionInput
 import com.fantamomo.slack.approver.slack.SlackWorkflowService
 import com.fantamomo.slack.approver.utils.blockkit.TagColor
 import com.fantamomo.slack.approver.utils.blockkit.TextStyle
@@ -557,9 +558,9 @@ object AppInfoViews {
             } + if (details.restriction != null) "\nThe restriction of the app is removed." else ""
 
             AppAdminAction.RESTRICT -> if (request != null) {
-                "This restricts *$name* and declines the pending request `${request.requestId}` of <@${request.userId}>. Future requests are declined automatically."
+                "This restricts *$name* and declines the pending request `${request.requestId}` of <@${request.userId}>."
             } else {
-                "This restricts *$name* for the whole organisation. Future requests are declined automatically."
+                "This restricts *$name* for the whole organisation."
             }
 
             AppAdminAction.UNINSTALL ->
@@ -604,7 +605,7 @@ object AppInfoViews {
                 expectedStateId = request?.stateId,
             ).encode(),
             submit = action.submit,
-            blocks = blocks,
+            blocks = if (action == AppAdminAction.RESTRICT) blocks + RestrictionInput.block() else blocks,
             close = "Cancel"
         )
     }
@@ -800,7 +801,7 @@ object AppInfoViews {
                         if (restriction == null) {
                             tag("false", TagColor.GREEN)
                         } else {
-                            tag("true", TagColor.RED)
+                            tag(restriction.type.label, TagColor.RED)
                             text(" by ")
                             safeUser(restriction.restrictedBy)
                             text(" on ")

@@ -22,12 +22,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.singleOrNull
 import kotlinx.coroutines.flow.toList
 import kotlinx.serialization.json.*
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.inSubQuery
-import org.jetbrains.exposed.v1.core.less
-import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.core.*
 import org.jetbrains.exposed.v1.r2dbc.select
 import org.jetbrains.exposed.v1.r2dbc.update
 import org.jetbrains.exposed.v1.r2dbc.upsert
@@ -155,7 +150,8 @@ object VerificationManager {
 
             val scopeRules = InstallRequestRepository.getScopeRules()
             val userRules = InstallRequestRepository.getCustomUserRules(record.userId)
-            val isAppRestricted = InstallRequestRepository.isAppRestricted(record.appId)
+            val isAppRestricted = InstallRequestRepository.getAppRestriction(record.appId)
+                ?.blocksRequest(record.requestedAt) == true
             val isAppProtected = InstallRequestRepository.isAppProtected(record.appId)
             val previousRequests =
                 InstallRequestRepository.findPreviousRequests(record.appId, record.userId, record.requestId)

@@ -1,0 +1,1 @@
+ALTER TABLE app_restriction ADD restriction_type VARCHAR(11) DEFAULT 'PERMANENT' NOT NULL;

@@ -5,6 +5,7 @@ import com.fantamomo.slack.approver.data.Constants.MARKETPLACE_URL
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.manager.InstallRequestRepository
 import com.fantamomo.slack.approver.manager.SlackManager
+import com.fantamomo.slack.approver.model.AppRestrictionType
 import com.fantamomo.slack.approver.slack.SlackInteractionHandler
 import com.fantamomo.slack.approver.slack.SlackWorkflowService
 import kotlinx.coroutines.CancellationException
@@ -223,7 +224,12 @@ object AppInfoHandler {
     private val runningActions = ConcurrentHashMap.newKeySet<String>()
 
     // the admin confirmed an action in the confirmation modal
-    suspend fun handleActionSubmit(userId: String, privateMetadata: String, reason: String?) {
+    suspend fun handleActionSubmit(
+        userId: String,
+        privateMetadata: String,
+        reason: String?,
+        restrictionType: AppRestrictionType,
+    ) {
         val metadata = AppInfoViews.ActionMetadata.decode(privateMetadata) ?: run {
             logger.warn("Invalid metadata of the app info action modal: ${privateMetadata.take(200)}")
             return
@@ -247,7 +253,7 @@ object AppInfoHandler {
             AppDetailsService.invalidate(appId)
             val details = AppDetailsService.get(appId, requestId, forceRefresh = true)
             staleError(details, action, metadata)
-                ?: execute(userId, action, details, reason?.trim()?.ifBlank { null })
+                ?: execute(userId, action, details, reason?.trim()?.ifBlank { null }, restrictionType)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -286,7 +292,13 @@ object AppInfoHandler {
     }
 
     // executes the action and returns the notice shown at the top of the modal
-    private suspend fun execute(userId: String, action: AppAdminAction, details: AppDetails, reason: String?): AppInfoNotice {
+    private suspend fun execute(
+        userId: String,
+        action: AppAdminAction,
+        details: AppDetails,
+        reason: String?,
+        restrictionType: AppRestrictionType,
+    ): AppInfoNotice {
         protectionError(details, action)?.let { return AppInfoNotice(it.replace("*", ""), success = false) }
 
         val appId = details.appId
@@ -321,17 +333,17 @@ object AppInfoHandler {
 
             AppAdminAction.RESTRICT -> {
                 if (request != null) {
-                    if (!SlackInteractionHandler.performRestrict(userId, request, reason)) {
+                    if (!SlackInteractionHandler.performRestrict(userId, request, reason, restrictionType)) {
                         return failed("The request was changed by someone else in the meantime, please try again.")
                     }
                 } else {
-                    InstallRequestRepository.restrictApp(appId, details.name.take(100), userId, reason)
+                    InstallRequestRepository.restrictApp(appId, details.name.take(100), userId, reason, restrictionType)
                     if (!SlackManager.restrictApp(appId, null, SharedData.enterpriseId, null)) {
-                        return failed("The app is restricted in this system, but Slack did not accept the restriction, check the logs.")
+                        return failed("Slack did not accept the ${restrictionType.label.lowercase()}. The setting was saved locally.")
                     }
-                    log(":lock: $appText was restricted by <@$userId>$reasonText.")
+                    log(":lock: ${restrictionType.label} applied to $appText by <@$userId>$reasonText.")
                 }
-                ok("The app was restricted.")
+                ok("${restrictionType.label} applied.")
             }
 
             AppAdminAction.UNINSTALL -> {

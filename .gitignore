@@ -2,3 +2,5 @@
 /local
 
 config.properties
+.knot/
+.git-old

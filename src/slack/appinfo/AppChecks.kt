@@ -1,6 +1,7 @@
 package com.fantamomo.slack.approver.slack.appinfo
 
 import com.fantamomo.slack.approver.model.AppDevelopmentType
+import com.fantamomo.slack.approver.model.AppRestrictionType
 import com.fantamomo.slack.approver.model.RequestStatus
 import com.fantamomo.slack.approver.model.RuleAction
 import com.fantamomo.slack.approver.utils.blockkit.TagColor
@@ -39,7 +40,7 @@ object AppChecks {
         }
 
         // ---- policy ----
-        if (d.restriction != null && info?.isInstalled == true) {
+        if (d.restriction?.type == AppRestrictionType.PERMANENT && info?.isInstalled == true) {
             add(AppCheck("restricted_but_installed", CheckLevel.DANGER, "The app is restricted here, but Slack says it is still installed."))
         }
         if (d.restriction != null && d.protection != null) {

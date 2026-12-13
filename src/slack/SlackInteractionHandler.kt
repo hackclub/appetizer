@@ -9,6 +9,7 @@ import com.fantamomo.slack.approver.manager.SlackManager
 import com.fantamomo.slack.approver.manager.SlackScopeCatalog
 import com.fantamomo.slack.approver.manager.VerificationManager
 import com.fantamomo.slack.approver.model.*
+import com.fantamomo.slack.approver.slack.appinfo.AppDetailsService
 import com.fantamomo.slack.approver.slack.appinfo.AppInfoHandler
 import com.fantamomo.slack.approver.slack.appinfo.AppInfoViews
 import com.fantamomo.slack.approver.slack.appinfo.AppLookup
@@ -17,6 +18,7 @@ import io.ktor.http.*
 import kotlinx.serialization.json.*
 import org.slf4j.LoggerFactory
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Clock
 
 // handler for managing interactions from slack and response to them
 object SlackInteractionHandler {
@@ -530,12 +532,10 @@ object SlackInteractionHandler {
             "Restrict App",
             "modal_restrict_submit",
             stateId?.let { "$requestId:$it" } ?: requestId,
-            "Restrict"
+            "Restrict",
+            includeRestrictionType = true,
         )
-        val opened = SlackManager.openView(triggerId, modal)
-        if (opened) return
-
-        executeRestrict(userId, requestId, stateId, null, triggerId)
+        SlackManager.openView(triggerId, modal)
     }
 
     private suspend fun handleReviewUndo(
@@ -676,7 +676,7 @@ object SlackInteractionHandler {
         when (callbackId) {
             "modal_approve_submit" -> executeApprove(userId, requestId, stateId, values, reason, triggerId)
             "modal_deny_submit" -> executeDeny(userId, requestId, stateId, reason, triggerId)
-            "modal_restrict_submit" -> executeRestrict(userId, requestId, stateId, reason, triggerId)
+            "modal_restrict_submit" -> executeRestrict(userId, requestId, stateId, reason, RestrictionInput.read(values), triggerId)
             // modals opened before the approve modal existed, the approve modal has the warning for own requests now
             "request_owner_approve" -> handleReviewApprove(userId, requestId, stateId, triggerId)
 
@@ -689,7 +689,7 @@ object SlackInteractionHandler {
             "modal_user_rule_submit" -> executeUserRuleSubmit(userId, view, privateMetadata, triggerId)
             "modal_delete_user_rule_submit" -> executeDeleteUserRuleSubmit(userId, privateMetadata, triggerId)
             AppInfoViews.CALLBACK_LOOKUP -> AppInfoHandler.handleLookupSubmit(userId, triggerId, values)
-            AppInfoViews.CALLBACK_ACTION -> AppInfoHandler.handleActionSubmit(userId, privateMetadata, reason)
+            AppInfoViews.CALLBACK_ACTION -> AppInfoHandler.handleActionSubmit(userId, privateMetadata, reason, RestrictionInput.read(values))
             "modal_protect_app_submit" -> executeProtectAppSubmit(userId, values, triggerId)
             "modal_unprotect_app_submit" -> executeUnprotectAppSubmit(userId, privateMetadata, triggerId)
             "modal_scope_test_submit" -> {
@@ -809,6 +809,7 @@ object SlackInteractionHandler {
         requestId: String,
         stateId: String?,
         reason: String?,
+        type: AppRestrictionType,
         triggerId: String?
     ) {
         if (!InstallRequestRepository.isTeamMemberAuthorized(userId)) {
@@ -845,14 +846,19 @@ object SlackInteractionHandler {
             return
         }
 
-        if (!performRestrict(userId, record, reason)) {
+        if (!performRestrict(userId, record, reason, type)) {
             if (triggerId != null) SlackWorkflowService.openStateMismatchMessage(triggerId)
         }
     }
 
     // restricts the app of the request (database, slack, review message, dm and log), the caller has to check the permissions.
     // Returns false if the request was changed in the meantime (the state id of the record is outdated)
-    internal suspend fun performRestrict(userId: String, record: InstallRequestRecord, reason: String?): Boolean {
+    internal suspend fun performRestrict(
+        userId: String,
+        record: InstallRequestRecord,
+        reason: String?,
+        type: AppRestrictionType,
+    ): Boolean {
         val requestId = record.requestId
         val stateId = InstallRequestRepository.updateResolutionIfState(
             requestId = requestId,
@@ -863,18 +869,14 @@ object SlackInteractionHandler {
             resolutionMessage = reason,
             actorType = "ADMIN",
             action = "RESTRICT",
-            reason = RequestDecisionReason.RESTRICTED_APPLICATION
+            reason = RequestDecisionReason.RESTRICTED_APPLICATION,
+            appRestriction = AppRestrictionInfo(record.appId, record.appName, userId, Clock.System.now(), reason, type),
         ) ?: run {
             logger.warn("Request $requestId was changed while $userId restricted it")
             return false
         }
 
-        InstallRequestRepository.restrictApp(
-            appId = record.appId,
-            appName = record.appName,
-            restrictedBy = userId,
-            reason = reason
-        )
+        AppDetailsService.invalidate(record.appId)
 
         val restricted = SlackManager.restrictApp(
             record.appId,
@@ -890,7 +892,8 @@ object SlackInteractionHandler {
             resolution = RequestDecision.RESTRICTED,
             reason = RequestDecisionReason.RESTRICTED_APPLICATION,
             resolvedBy = userId,
-            resolutionMessage = reason
+            resolutionMessage = reason,
+            restrictionType = type,
         )
 
         record.reviewMessageTs?.let { ts ->
@@ -898,7 +901,7 @@ object SlackInteractionHandler {
                 record.reviewChannelId ?: Config.SLACK_CHANNEL_REVIEW,
                 ts,
                 userId,
-                "restricted the application.",
+                "applied a ${type.label.lowercase()} to the application.",
                 reason
             )
         }
@@ -919,7 +922,8 @@ object SlackInteractionHandler {
             userId = record.userId,
             actorId = userId,
             appId = record.appId,
-            action = RequestDecision.RESTRICTED
+            action = RequestDecision.RESTRICTED,
+            restrictionType = type,
         )
         ApprovalsChannelManager.postActor(record, userId, ApprovalsChannelManager.Action.RESTRICTED)
         return true
@@ -1102,7 +1106,8 @@ object SlackInteractionHandler {
         }
 
         // these could have changed since the request was evaluated
-        if (InstallRequestRepository.isAppRestricted(record.appId) || InstallRequestRepository.isAppProtected(record.appId)) {
+        val restriction = InstallRequestRepository.getAppRestriction(record.appId)
+        if (restriction?.blocksRequest(record.requestedAt) == true || InstallRequestRepository.isAppProtected(record.appId)) {
             logger.info("User $userId tried to skip the optional scopes of request $requestId, but the app is restricted or protected now")
             SlackManager.sendDm(userId) {
                 section {

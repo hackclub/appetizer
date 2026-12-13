@@ -33,25 +33,36 @@ object InstallRequestRepository {
         }
     }
 
-    suspend fun restrictApp(appId: String, appName: String, restrictedBy: String, reason: String?) {
+    suspend fun restrictApp(
+        appId: String,
+        appName: String,
+        restrictedBy: String,
+        reason: String?,
+        type: AppRestrictionType,
+    ) {
         try {
             DatabaseManager.transaction {
-                AppRestrictionTable.upsert(
-                    AppRestrictionTable.appId,
-                    where = { AppRestrictionTable.appId eq appId }
-                ) {
-                    it[AppRestrictionTable.appId] = appId
-                    it[AppRestrictionTable.appName] = appName
-                    it[AppRestrictionTable.restrictedBy] = restrictedBy
-                    it[AppRestrictionTable.restrictedAt] = Clock.System.now()
-                    it[AppRestrictionTable.reason] = reason
-                    it[AppRestrictionTable.deleted] = false
-                }
+                saveAppRestriction(AppRestrictionInfo(appId, appName, restrictedBy, Clock.System.now(), reason, type))
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger.error("Error occurred while restricting app $appId", e)
             throw e
+        }
+    }
+
+    private suspend fun saveAppRestriction(restriction: AppRestrictionInfo) {
+        AppRestrictionTable.upsert(
+            AppRestrictionTable.appId,
+            where = { AppRestrictionTable.appId eq restriction.appId }
+        ) {
+            it[appId] = restriction.appId
+            it[appName] = restriction.appName
+            it[restrictedBy] = restriction.restrictedBy
+            it[restrictedAt] = restriction.restrictedAt
+            it[reason] = restriction.reason
+            it[restrictionType] = restriction.type
+            it[deleted] = false
         }
     }
 
@@ -561,7 +572,8 @@ object InstallRequestRepository {
         action: String = resolution.name,
         reason: RequestDecisionReason = RequestDecisionReason.MANUAL_OVERRIDE,
         // optional scopes which are left out of the approval, they are marked as excluded (and all others not)
-        excludedScopes: Set<ScopeIdentity>? = null
+        excludedScopes: Set<ScopeIdentity>? = null,
+        appRestriction: AppRestrictionInfo? = null,
     ): String? {
         val now = Clock.System.now()
         val newState = randomString(20)
@@ -577,6 +589,8 @@ object InstallRequestRepository {
                     it[stateId] = newState
                 }
                 if (updated == 0) return@transaction null
+
+                if (appRestriction != null) saveAppRestriction(appRestriction)
 
                 if (excludedScopes != null) {
                     InstallRequestScopeTable.update({ InstallRequestScopeTable.requestId eq requestId }) {
@@ -1260,6 +1274,7 @@ object InstallRequestRepository {
                             restrictedBy = it[AppRestrictionTable.restrictedBy],
                             restrictedAt = it[AppRestrictionTable.restrictedAt],
                             reason = it[AppRestrictionTable.reason],
+                            type = it[AppRestrictionTable.restrictionType],
                         )
                     }
             }
