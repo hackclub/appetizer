@@ -1802,7 +1802,8 @@ object SlackWorkflowService {
             val granted = scopes != null && scope in scopes
             "${if (granted) ":white_check_mark:" else ":heavy_minus_sign:"} `$scope`: $usage"
         } + listOf(
-            "${if (SharedData.validClientTokens) ":white_check_mark:" else ":heavy_minus_sign:"} client token: app details, commands, configuration changes",
+            "${if (SlackClientSession.isValid(ClientSession.ENTERPRISE)) ":white_check_mark:" else ":heavy_minus_sign:"} enterprise client token: app profiles and details, user profiles",
+            "${if (SlackClientSession.isValid(ClientSession.WORKSPACE)) ":white_check_mark:" else ":heavy_minus_sign:"} workspace client token: installed apps, commands, command changes, bot lookups",
         )
 
         SlackManager.publishHomeView(userId) {

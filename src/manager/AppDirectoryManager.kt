@@ -7,6 +7,8 @@ import com.fantamomo.slack.approver.model.InstalledAppEntry
 import com.fantamomo.slack.approver.model.ManagerApp
 import com.fantamomo.slack.approver.model.OrgDecision
 import com.fantamomo.slack.approver.model.OrgDecisionStatus
+import com.fantamomo.slack.approver.slack.SlackClientSession
+import com.fantamomo.slack.approver.slack.SlackClientSession.sessionCookie
 import com.fantamomo.slack.approver.utils.RateLimitAvoider
 import io.ktor.client.request.*
 import io.ktor.client.request.forms.*
@@ -47,6 +49,7 @@ object AppDirectoryManager {
     private const val MAX_PAGES = 200
     private const val MAX_ATTEMPTS = 3
     private val PAGE_DELAY = 500.milliseconds
+    private val TEMPORARY_ERRORS = setOf("internal_error", "fatal_error", "service_unavailable", "request_timeout")
 
     // the snapshots are replaced as a whole, readers never see a half synced list
     @Volatile
@@ -276,21 +279,22 @@ object AppDirectoryManager {
         client: Boolean,
     ): JsonObject? {
         repeat(MAX_ATTEMPTS) { attempt ->
+            // the installed list needs the workspace client token, the decisions the user token
+            val session = if (client) SlackClientSession.sessionFor(method) ?: return null else null
             val retryAfter: Duration = try {
                 val response = limiter.withLimit(low = true) {
                     // the token is sent in the body, so it never ends up in a log or proxy (like the request url)
                     SharedData.httpClient.submitForm(
                         url = "$SLACK_API/$method",
                         formParameters = Parameters.build {
-                            if (client) append("token", Config.SLACK_CLIENT_TOKEN)
+                            if (session != null) append("token", SlackClientSession.token(session)!!)
                             append("limit", PAGE_SIZE.toString())
                             params.forEach { (k, v) -> append(k, v) }
                             cursor?.let { append("cursor", it) }
                         }
                     ) {
-                        if (client) {
-                            if (SharedData.rawDCookie) header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
-                            else cookie("d", Config.SLACK_SESSION_COOKIE)
+                        if (session != null) {
+                            sessionCookie()
                         } else {
                             bearerAuth(Config.SLACK_USER_TOKEN)
                         }
@@ -311,9 +315,16 @@ object AppDirectoryManager {
                     }
                     val json = SharedData.json.parseToJsonElement(text).jsonObject
                     if (json["ok"]?.jsonPrimitive?.booleanOrNull == true) return json
-                    when (val error = json.string("error")) {
-                        "ratelimited" -> wait ?: 30.seconds
-                        "internal_error", "fatal_error", "service_unavailable", "request_timeout" -> 5.seconds
+                    val error = json.string("error")
+                    val next = session?.let { SlackClientSession.switchFor(method, it, error) }
+                    when {
+                        // the other client token is used in the next attempt
+                        next != null -> {
+                            SlackClientSession.remember(method, next)
+                            Duration.ZERO
+                        }
+                        error == "ratelimited" -> wait ?: 30.seconds
+                        error in TEMPORARY_ERRORS -> 5.seconds
                         else -> {
                             logger.warn("{} failed: {}", method, error)
                             return null

@@ -1,6 +1,8 @@
 package com.fantamomo.slack.approver.manager
 
 import com.fantamomo.slack.approver.data.Config
+import com.fantamomo.slack.approver.slack.SlackClientSession
+import com.fantamomo.slack.approver.slack.SlackClientSession.sessionCookie
 import com.fantamomo.slack.approver.data.Constants
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.model.*
@@ -317,20 +319,19 @@ object AppInfoManager {
         require(canBeUsed()) { "Client tokens are not valid" }
 
         return try {
-            val response = SharedData.httpClient.get("https://slack.com/api/apps.about.info") {
-                parameter("token", Config.SLACK_CLIENT_TOKEN)
-                parameter("app_id", id)
-                if (SharedData.rawDCookie) {
-                    header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
-                } else {
-                    cookie("d", Config.SLACK_SESSION_COOKIE)
+            val json = SlackClientSession.call("apps.about.info") { token ->
+                val response = SharedData.httpClient.get("https://slack.com/api/apps.about.info") {
+                    parameter("token", token)
+                    parameter("app_id", id)
+                    sessionCookie()
                 }
-            }
-            if (!response.status.isSuccess()) {
-                logger.warn("Failed to get apps.about.info for $id: ${response.status}")
-                return null
-            }
-            val json = SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
+                if (!response.status.isSuccess()) {
+                    logger.warn("Failed to get apps.about.info for $id: ${response.status}")
+                    null
+                } else {
+                    SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
+                }
+            } ?: return null
             if (json["ok"]?.jsonPrimitiveOrNull?.booleanOrNull != true) {
                 val error = json["error"]?.jsonPrimitiveOrNull?.contentOrNull
                 if (error == "app_not_found") {
@@ -353,24 +354,20 @@ object AppInfoManager {
     private suspend fun appProfile(id: String): JsonObject {
         val url = "https://slack.com/api/apps.profile.get"
 
-        val response = SharedData.httpClient.get(url) {
-            parameter("app", id)
-            parameter("token", Config.SLACK_CLIENT_TOKEN)
-
-            if (SharedData.rawDCookie) {
-                header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
-            } else {
-                cookie("d", Config.SLACK_SESSION_COOKIE)
+        val responseJson = SlackClientSession.call("apps.profile.get") { token ->
+            val response = SharedData.httpClient.get(url) {
+                parameter("app", id)
+                parameter("token", token)
+                sessionCookie()
             }
-        }
 
-        // the caller logs the failure (once, together with the other source)
-        if (!response.status.isSuccess()) {
-            throw IllegalStateException("apps.profile.get returned ${response.status}")
-        }
+            // the caller logs the failure (once, together with the other source)
+            if (!response.status.isSuccess()) {
+                throw IllegalStateException("apps.profile.get returned ${response.status}")
+            }
 
-        val responseText = response.bodyAsText()
-        val responseJson = SharedData.json.parseToJsonElement(responseText).jsonObject
+            SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
+        } ?: throw IllegalStateException("apps.profile.get: no client token")
         if (responseJson["ok"]?.jsonPrimitiveOrNull?.booleanOrNull != true) {
             val error = responseJson["error"]?.jsonPrimitiveOrNull?.contentOrNull
             if (error == "app_not_found") throw AppNotFoundException(id, "apps.profile.get")

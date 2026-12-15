@@ -4,6 +4,8 @@ import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.RateLimits
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.manager.InstallRequestRepository
+import com.fantamomo.slack.approver.slack.SlackClientSession
+import com.fantamomo.slack.approver.slack.SlackClientSession.sessionCookie
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import kotlinx.coroutines.CancellationException
@@ -239,24 +241,23 @@ object AppLookup {
         value: String,
         rateLimit: com.fantamomo.slack.approver.utils.RateLimitAvoider
     ): JsonObject? {
-        val useClientToken = SharedData.validClientTokens
-        return try {
+        suspend fun send(token: String?): JsonObject {
             val response = rateLimit.withLimit {
                 SharedData.httpClient.get("https://slack.com/api/$method") {
                     parameter(parameterName, value)
-                    if (useClientToken) {
-                        parameter("token", Config.SLACK_CLIENT_TOKEN)
-                        if (SharedData.rawDCookie) {
-                            header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
-                        } else {
-                            cookie("d", Config.SLACK_SESSION_COOKIE)
-                        }
+                    if (token != null) {
+                        parameter("token", token)
+                        sessionCookie()
                     } else {
                         bearerAuth(Config.SLACK_BOT_TOKEN)
                     }
                 }
             }
-            val json = SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
+            return SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
+        }
+        return try {
+            val json = if (SharedData.validClientTokens) SlackClientSession.call(method) { send(it) } ?: send(null)
+            else send(null)
             if ((json["ok"] as? JsonPrimitive)?.booleanOrNull != true) {
                 // mostly wrong input (user_not_found, bot_not_found, ...), not a problem of the program
                 logger.info("$method failed for $value: ${json["error"]}")

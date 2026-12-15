@@ -75,10 +75,16 @@ object Config {
         description = "The Slack signing secret used to verify HTTP requests from Slack."
     )
 
-    val SLACK_CLIENT_TOKEN: String by string(
-        key = "slack.client.token",
+    val SLACK_CLIENT_ENTERPRISE_TOKEN: String by string(
+        key = "slack.client.enterprise.token",
         default = "",
-        description = "The Slack client token required for command checking."
+        description = "The Slack client token (xoxc-) of the organisation. Used for apps.profile.get, apps.about.info and users.info."
+    )
+
+    val SLACK_CLIENT_WORKSPACE_TOKEN: String by string(
+        key = "slack.client.workspace.token",
+        default = "",
+        description = "The Slack client token (xoxc-) of a workspace. Used for admin.apps.installed.list, client.appCommands, bots.info and the command websocket."
     )
 
     val SLACK_SESSION_COOKIE: String by string(
@@ -131,6 +137,7 @@ object Config {
 
         mayCreateConfig()
         loadProperties()
+        warnRemovedKeys()
         validateAndLoad()
         initialized = true
     }
@@ -353,6 +360,20 @@ object Config {
                 configPath.toAbsolutePath(),
                 ex.message
             )
+        }
+    }
+
+    // keys that were replaced, they are ignored, so a deployment that still sets them would silently lose features
+    private val REMOVED_KEYS = mapOf(
+        "slack.client.token" to "slack.client.enterprise.token and slack.client.workspace.token",
+    )
+
+    private fun warnRemovedKeys() {
+        for ((key, replacement) in REMOVED_KEYS) {
+            val envKey = key.uppercase().replace('.', '_')
+            if (properties.getProperty(key) != null || System.getenv(envKey) != null) {
+                logger.warn("Configuration '{}' ({}) is not used anymore and is ignored. Use {} instead.", key, envKey, replacement)
+            }
         }
     }
 

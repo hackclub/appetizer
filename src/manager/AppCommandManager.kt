@@ -1,9 +1,10 @@
 package com.fantamomo.slack.approver.manager
 
-import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.db.AppCommandsTable
 import com.fantamomo.slack.approver.model.SlashCommand
+import com.fantamomo.slack.approver.slack.SlackClientSession
+import com.fantamomo.slack.approver.slack.SlackClientSession.sessionCookie
 import io.ktor.client.plugins.websocket.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -43,6 +44,7 @@ object AppCommandManager {
 
     private const val CORE = "CORE"
     private const val CLIENT_WEBSOCKET_URL = "wss://wss-primary.slack.com/"
+    private const val APP_COMMANDS = "client.appCommands"
 
     @Serializable
     private data class Response(
@@ -72,8 +74,13 @@ object AppCommandManager {
     @OptIn(ExperimentalSerializationApi::class)
     suspend fun start() {
         requireValid()
+        // a switch to the other token is tried right away, but only once in a row (both tokens could refuse)
+        var switched = false
         while (true) {
+            var retryNow = false
             try {
+                val session = SlackClientSession.sessionFor(APP_COMMANDS)
+                    ?: error("No client token for $APP_COMMANDS")
                 // the client.appCommand api is really confusing:
                 // slack commands are not namespaced, so if multiply apps register the same command
                 // the most recently installed app takes precedence (see https://docs.slack.dev/interactivity/implementing-slash-commands#naming_your_command)
@@ -83,13 +90,9 @@ object AppCommandManager {
                 // Slack will still show the first app in the command completion
                 // the fix: listenForCommandChanges (the 'commands_changed' events name the real owner) and the ownership
                 // from those events is trusted over this snapshot (see CommandOwnership)
-                val response = SharedData.httpClient.get("https://slack.com/api/client.appCommands") {
-                    parameter("token", Config.SLACK_CLIENT_TOKEN)
-                    if (SharedData.rawDCookie) {
-                        header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
-                    } else {
-                        cookie("d", Config.SLACK_SESSION_COOKIE)
-                    }
+                val response = SharedData.httpClient.get("https://slack.com/api/$APP_COMMANDS") {
+                    parameter("token", SlackClientSession.token(session))
+                    sessionCookie()
                 }
 
                 // doing it this way because the response from slack it currently around 4 MB and there it no way to limit it
@@ -97,7 +100,15 @@ object AppCommandManager {
                     response.bodyAsChannel().asSource().buffered()
                 )
                 if (!decodedResponse.ok) {
-                    logger.error("Failed to fetch commands from Slack: ${decodedResponse.error}")
+                    // the response is streamed, so it is not sent again here: the next round uses the other token
+                    val next = SlackClientSession.switchFor(APP_COMMANDS, session, decodedResponse.error)
+                    if (next != null && !switched) {
+                        logger.info("$APP_COMMANDS does not work with the ${session.name.lowercase()} client token (${decodedResponse.error}), trying the ${next.name.lowercase()} one")
+                        SlackClientSession.remember(APP_COMMANDS, next)
+                        retryNow = true
+                    } else {
+                        logger.error("Failed to fetch commands from Slack: ${decodedResponse.error}")
+                    }
                 } else {
                     val commands = decodedResponse.commands
 
@@ -115,7 +126,8 @@ object AppCommandManager {
             } catch (e: Exception) {
                 logger.error("Failed to fetch commands", e)
             }
-            delay(30.minutes)
+            switched = retryNow
+            if (!retryNow) delay(30.minutes)
         }
     }
 
@@ -231,16 +243,12 @@ object AppCommandManager {
         var reconnectUrl: String? = null
         var failures = 0
         while (true) {
-            val url = reconnectUrl ?: "$CLIENT_WEBSOCKET_URL?token=${Config.SLACK_CLIENT_TOKEN.encodeURLParameter()}"
+            val token = SlackClientSession.sessionFor(SlackClientSession.WEBSOCKET)?.let { SlackClientSession.token(it) }
+                ?: error("No client token for the client websocket")
+            val url = reconnectUrl ?: "$CLIENT_WEBSOCKET_URL?token=${token.encodeURLParameter()}"
             reconnectUrl = null
             try {
-                SharedData.httpClient.webSocket(url, request = {
-                    if (SharedData.rawDCookie) {
-                        header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
-                    } else {
-                        cookie("d", Config.SLACK_SESSION_COOKIE)
-                    }
-                }) {
+                SharedData.httpClient.webSocket(url, request = { sessionCookie() }) {
                     logger.info("Connected to the Slack client websocket, listening for command changes")
                     failures = 0
                     val pinger = launch {
@@ -284,7 +292,7 @@ object AppCommandManager {
                 // the url contains the token, so never log the message as it is
                 logger.warn(
                     "Slack client websocket failed ($failures): ${e::class.simpleName}: ${
-                        e.message?.replace(Config.SLACK_CLIENT_TOKEN, "<token>")
+                        e.message?.replace(token, "<token>")
                     }"
                 )
             }
@@ -391,17 +399,16 @@ object AppCommandManager {
 
         // 1. the simple one
         try {
-            val response = SharedData.httpClient.get("https://slack.com/api/apps.about.info") {
-                if (SharedData.rawDCookie) {
-                    header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
-                } else {
-                    cookie("d", Config.SLACK_SESSION_COOKIE)
+            var text = ""
+            val json = SlackClientSession.call("apps.about.info") { token ->
+                val response = SharedData.httpClient.get("https://slack.com/api/apps.about.info") {
+                    sessionCookie()
+                    parameter("token", token)
+                    parameter("app_id", appId)
                 }
-                parameter("token", Config.SLACK_CLIENT_TOKEN)
-                parameter("app_id", appId)
-            }
-            val text = response.bodyAsText()
-            val json = SharedData.json.parseToJsonElement(text).jsonObject
+                text = response.bodyAsText()
+                SharedData.json.parseToJsonElement(text).jsonObject
+            } ?: error("No client token for apps.about.info")
             if (json["ok"]?.jsonPrimitive?.booleanOrNull != null) {
                 if ((json["error"] as? JsonPrimitive)?.contentOrNull != "app_not_found") {
                     firstTry = json

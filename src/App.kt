@@ -4,6 +4,8 @@ import com.fantamomo.slack.approver.app.rootModule
 import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.manager.*
+import com.fantamomo.slack.approver.slack.ClientSession
+import com.fantamomo.slack.approver.slack.SlackClientSession
 import com.fantamomo.slack.approver.utils.maskSlackToken
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -152,9 +154,11 @@ object App {
         require(Config.SLACK_BOT_TOKEN.startsWith("xoxb-")) { "A bot token must start with xoxb-" }
         require(Config.SLACK_USER_TOKEN.startsWith("xoxp-")) { "A user token must start with xoxp-" }
         require(!Config.SOCKET_MODE || Config.SLACK_APP_TOKEN.startsWith("xapp-")) { "When using Socket Mode, a Slack App Token must start with xapp-" }
-        require(Config.SLACK_CLIENT_TOKEN.run { isEmpty() || startsWith("xoxc-") }) { "A client token must start with xoxc-" }
+        require(Config.SLACK_CLIENT_ENTERPRISE_TOKEN.run { isEmpty() || startsWith("xoxc-") }) { "The enterprise client token must start with xoxc-" }
+        require(Config.SLACK_CLIENT_WORKSPACE_TOKEN.run { isEmpty() || startsWith("xoxc-") }) { "The workspace client token must start with xoxc-" }
         require(Config.SLACK_SESSION_COOKIE.run { isEmpty() || startsWith("xoxd-") }) { "A session cookie must start with xoxd-" }
-        require(Config.SLACK_CLIENT_TOKEN.isEmpty() == Config.SLACK_SESSION_COOKIE.isEmpty()) { "A client token and session cookie must be provided together" }
+        val anyClientToken = Config.SLACK_CLIENT_ENTERPRISE_TOKEN.isNotEmpty() || Config.SLACK_CLIENT_WORKSPACE_TOKEN.isNotEmpty()
+        require(anyClientToken == Config.SLACK_SESSION_COOKIE.isNotEmpty()) { "The client tokens and the session cookie must be provided together" }
 
         val start = Clock.System.now()
 
@@ -194,37 +198,53 @@ object App {
             }
         }
 
-        val slackClientToken = Config.SLACK_CLIENT_TOKEN.ifBlank { null }?.let {
-            async {
-                checkToken(
-                    it,
-                    null,
-                    dCookie = Config.SLACK_SESSION_COOKIE
-                )
+        // the enterprise and the workspace client token are checked one after the other, the first one also finds
+        // out if the session cookie is raw or URL encoded (SharedData.rawDCookie)
+        val slackClientTokens = async {
+            ClientSession.entries.associateWith { session ->
+                SlackClientSession.configuredToken(session)?.let { checkToken(it, null, dCookie = Config.SLACK_SESSION_COOKIE) }
             }
         }
 
         val botResponse = slackBotToken.await() ?: return@coroutineScope false
         val userResponse = slackUserToken.await() ?: return@coroutineScope false
         val appResponse = slackAppToken?.await()
-        val clientResponse = slackClientToken?.await()
+        val clientResponses = slackClientTokens.await()
 
         val duration = Clock.System.now() - start
         logger.info("Checked tokens in $duration")
 
         val botEnterpriseId = (botResponse["enterprise_id"] as? JsonPrimitive)?.contentOrNull
         val userEnterpriseId = (userResponse["enterprise_id"] as? JsonPrimitive)?.contentOrNull
-        val clientEnterpriseId = (clientResponse?.get("enterprise_id") as? JsonPrimitive)?.contentOrNull
 
         if (botEnterpriseId != userEnterpriseId) {
             logger.error("User token ($userEnterpriseId) is from a different enterprise than the bot token ($botEnterpriseId)")
             return@coroutineScope false
         }
-        if (botEnterpriseId != clientEnterpriseId && clientResponse != null) {
-            logger.error("Client token ($clientEnterpriseId) is from a different enterprise than the bot token ($botEnterpriseId)")
-            return@coroutineScope false
+        val validClientSessions = mutableSetOf<ClientSession>()
+        for ((session, response) in clientResponses) {
+            if (response == null) continue
+            val name = session.name.lowercase()
+            val clientEnterpriseId = (response["enterprise_id"] as? JsonPrimitive)?.contentOrNull
+            if (botEnterpriseId != clientEnterpriseId) {
+                logger.error("The $name client token ($clientEnterpriseId) is from a different enterprise than the bot token ($botEnterpriseId)")
+                return@coroutineScope false
+            }
+            // an organisation token belongs to the enterprise (E…), a workspace token to a workspace (T…)
+            val teamId = (response["team_id"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val looksLikeEnterprise = teamId.startsWith("E")
+            if (looksLikeEnterprise != (session == ClientSession.ENTERPRISE)) {
+                logger.warn("The $name client token belongs to $teamId, it looks like the enterprise and workspace client tokens are swapped")
+            }
+            validClientSessions += session
         }
-        SharedData.validClientTokens = clientResponse != null
+        for (session in ClientSession.entries) {
+            if (session !in validClientSessions) {
+                logger.warn("No valid ${session.name.lowercase()} client token, the methods that need it fall back to the other one (if there is one)")
+            }
+        }
+        SlackClientSession.setValid(validClientSessions)
+        SharedData.validClientTokens = validClientSessions.isNotEmpty()
         if (botEnterpriseId == null) {
             // we should never get here because Slack does not allow non-enterprise apps to access our required scopes
             logger.error("App is not installed in an enterprise organisation")

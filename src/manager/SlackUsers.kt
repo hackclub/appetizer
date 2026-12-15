@@ -3,6 +3,8 @@ package com.fantamomo.slack.approver.manager
 import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.RateLimits
 import com.fantamomo.slack.approver.data.SharedData
+import com.fantamomo.slack.approver.slack.SlackClientSession
+import com.fantamomo.slack.approver.slack.SlackClientSession.sessionCookie
 import com.fantamomo.slack.approver.utils.ExpiringCache
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -28,22 +30,22 @@ object SlackUsers {
         if (!canLoadProfiles()) return null
 
         val json = try {
-            val response = RateLimits.USERS_INFO.withLimit {
-                SharedData.httpClient.get("https://slack.com/api/users.info") {
-                    parameter("user", userId)
-                    if (SharedData.validClientTokens) {
-                        parameter("token", Config.SLACK_CLIENT_TOKEN)
-                        if (SharedData.rawDCookie) {
-                            header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
+            suspend fun send(token: String?): JsonObject {
+                val response = RateLimits.USERS_INFO.withLimit {
+                    SharedData.httpClient.get("https://slack.com/api/users.info") {
+                        parameter("user", userId)
+                        if (token != null) {
+                            parameter("token", token)
+                            sessionCookie()
                         } else {
-                            cookie("d", Config.SLACK_SESSION_COOKIE)
+                            bearerAuth(Config.SLACK_BOT_TOKEN)
                         }
-                    } else {
-                        bearerAuth(Config.SLACK_BOT_TOKEN)
                     }
                 }
+                return SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
             }
-            SharedData.json.parseToJsonElement(response.bodyAsText()).jsonObject
+            if (SharedData.validClientTokens) SlackClientSession.call("users.info") { send(it) } ?: send(null)
+            else send(null)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
