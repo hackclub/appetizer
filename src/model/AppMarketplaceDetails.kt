@@ -19,6 +19,40 @@ data class AppMarketplaceDetails(
     val isCallsApp: Boolean,
     val isOrgReadyApp: Boolean,
     val supportsEnterpriseManagedAuthorization: Boolean,
+    // the rest of apps.profile.get and the marketplace page (see also slack-apps-info and app-radar)
+    val profile: AppProfileDetails = AppProfileDetails(),
+)
+
+data class AppProfileDetails(
+    val developerName: String? = null,
+    // who installed the app (installation_summary or auth.created_by)
+    val installerId: String? = null,
+    // the collaborators of the app (owner_ids), only filled for apps of this organisation
+    val collaboratorIds: List<String> = emptyList(),
+    // the bot scopes which are granted at the moment
+    val grantedBotScopes: List<String> = emptyList(),
+    // unix seconds, when the current authorization was created
+    val lastAuthorizedAt: Long? = null,
+    // e.g. workspace_only, org_installed, org_ready
+    val orgStatus: String? = null,
+    val categories: List<String> = emptyList(),
+    val isDirectoryPublished: Boolean = false,
+    val isDistributed: Boolean = false,
+    val isWorkflowApp: Boolean = false,
+    val isSlackIntegration: Boolean = false,
+    // legacy workspace app (xoxa tokens)
+    val isLegacyWorkspaceApp: Boolean = false,
+    val homeTabEnabled: Boolean = false,
+    val messagesTabEnabled: Boolean = false,
+    val supportUrl: String? = null,
+    val configUrl: String? = null,
+    val companyLocation: String? = null,
+    val hasDataRetentionPolicy: Boolean = false,
+    // from the marketplace page
+    val pricing: String? = null,
+    val languages: List<String> = emptyList(),
+    val supportEmail: String? = null,
+    val isSlackOwned: Boolean = false,
 )
 
 data class AppAuthorization(

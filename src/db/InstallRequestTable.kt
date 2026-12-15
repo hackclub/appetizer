@@ -55,6 +55,10 @@ object InstallRequestTable : Table("install_request") {
         .nullable()
         .comment("The owner of this alt account")
 
+    val managerAppId = varchar("manager_app_id", 20)
+        .nullable()
+        .comment("The app which manages this app and made the request for it (e.g. ChatGPT or Vercel creating apps for their users)")
+
     val slackResolution = enumerationByDynamicName<SlackResolution>("slack_resolution")
         .nullable()
         .comment("What resolution slack came")

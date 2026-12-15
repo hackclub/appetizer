@@ -110,6 +110,10 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
                     text(" ")
                     tag("looked up", TagColor.PURPLE)
                 }
+                req.managerAppId?.let {
+                    text(" ")
+                    tag("via ${managerLabel(d, it)}", TagColor.PURPLE)
+                }
                 cleanLine(req.appName)?.takeIf { !it.equals(d.name, ignoreCase = true) }?.let {
                     text("\nRequested as ")
                     text(it.take(80), style = TextStyle(bold = true))
@@ -266,8 +270,21 @@ enum class AppInfoDetail(val title: String, val buttonLabel: String) {
 
         override fun footer(d: AppDetails) = "What the app is allowed to do, as described by Slack."
     },
+    MANAGED_APPS("Managed Apps", "Managed apps") {
+        override fun items(d: AppDetails): List<AppInfoEntry> = d.managedApps.map { [id, name] ->
+            {
+                text(cleanLine(name, 80) ?: id, style = TextStyle(bold = true))
+                text(" (")
+                if (isAppId(id)) link("$MARKETPLACE_URL$id", id) else text(id.take(30), style = TextStyle(code = true))
+                text(")")
+            }
+        }
+
+        override fun footer(d: AppDetails) =
+            "Apps which were created through ${cleanLine(d.name, 60) ?: "this app"} (requested through it or marked as managed by it in Slack)."
+    },
     URLS("URLs", "URLs") {
-        override fun items(d: AppDetails): List<AppInfoEntry> = d.urls().map { (label, url) ->
+        override fun items(d: AppDetails): List<AppInfoEntry> = d.urls().map { [label, url] ->
             {
                 text("${label.take(80)}: ", style = TextStyle(bold = true))
                 // a broken url in a link element would make slack reject the whole view
@@ -650,6 +667,14 @@ object AppInfoViews {
                     user(it)
                     cleanLine(market.botUsername, 80)?.let { name -> text(" (@$name)") }
                 }
+                d.managerApp?.let { manager ->
+                    text("\nManaged by: ", style = TextStyle(bold = true))
+                    managerApp(manager)
+                }
+                market?.profile?.developerName?.let { cleanLine(it, 80) }?.let {
+                    text("\nDeveloper: ", style = TextStyle(bold = true))
+                    text(it)
+                }
                 val otherNames = d.otherNames
                 if (otherNames.isNotEmpty()) {
                     text("\nAlso known as: ", style = TextStyle(bold = true))
@@ -728,6 +753,12 @@ object AppInfoViews {
                         )
                         text(")")
                     }
+                    req.managerAppId?.let { managerId ->
+                        richTextSection {
+                            text("Made through: ", style = TextStyle(bold = true))
+                            managerApp(ctx.details.managerApp?.takeIf { it.id == managerId } ?: ManagerApp(managerId, null))
+                        }
+                    }
                     richTextSection {
                         text("Status: ", style = TextStyle(bold = true))
                         statusTag(req)
@@ -794,6 +825,7 @@ object AppInfoViews {
                             false -> tag("false", TagColor.RED)
                             null -> tag("unknown", TagColor.BROWN)
                         }
+                        d.marketplace?.profile?.orgStatus?.let { text(" (${orgStatusLabel(it)})") }
                     }
                     richTextSection {
                         text("Restricted: ", style = TextStyle(bold = true))
@@ -807,6 +839,27 @@ object AppInfoViews {
                             text(" on ")
                             date(restriction.restrictedAt.epochSeconds)
                             cleanLine(restriction.reason, 200)?.let { text(" ($it)") }
+                        }
+                    }
+                    d.orgDecision?.let { decision ->
+                        richTextSection {
+                            text("Slack decision: ", style = TextStyle(bold = true))
+                            when (decision.status) {
+                                OrgDecisionStatus.APPROVED -> tag("approved", TagColor.GREEN)
+                                OrgDecisionStatus.RESTRICTED -> tag("restricted", TagColor.RED)
+                            }
+                            if (isUserId(decision.resolvedBy)) {
+                                text(" by ")
+                                user(decision.resolvedBy!!)
+                            }
+                            plausibleEpochSeconds(decision.resolvedAt)?.let {
+                                text(" on ")
+                                date(it)
+                            }
+                            if (decision.resolvedBy != null && decision.resolvedBy != authorizedUserId()) {
+                                text(" ")
+                                tag("outside this bot", TagColor.ORANGE)
+                            }
                         }
                     }
                     richTextSection {
@@ -880,19 +933,30 @@ object AppInfoViews {
                         if (info?.isSearchApp == true) add("search" to TagColor.PURPLE)
                         if (d.marketplace?.isCallsApp == true) add("calls" to TagColor.PURPLE)
                         if (d.marketplace?.isOrgReadyApp == true) add("org ready" to TagColor.PURPLE)
-                        if (d.marketplace?.mcpServers?.isNotEmpty() == true) add("MCP" to TagColor.PURPLE)
+                        if (d.marketplace?.mcpServers?.isNotEmpty() == true || d.installedEntry?.mcpEnabled == true) add("MCP" to TagColor.PURPLE)
+                        val profile = d.marketplace?.profile
+                        if (d.managerApp != null) add("managed app" to TagColor.PURPLE)
+                        if (d.managedApps.isNotEmpty()) add("manager app" to TagColor.ORANGE)
+                        if (profile?.isWorkflowApp == true) add("workflow app" to TagColor.PURPLE)
+                        if (profile?.isSlackIntegration == true || profile?.isSlackOwned == true) add("built by Slack" to TagColor.GREEN)
+                        if (profile?.isDirectoryPublished == true) add("marketplace" to TagColor.GREEN)
+                        else if (profile?.isDistributed == true) add("distributed, not in the marketplace" to TagColor.YELLOW)
+                        if (profile?.isLegacyWorkspaceApp == true) add("legacy workspace app" to TagColor.BROWN)
+                        if (d.installedEntry?.socketMode == true) add("socket mode" to TagColor.BLUE)
                     }
                     if (flags.isNotEmpty()) richTextSection {
                         text("Features: ", style = TextStyle(bold = true))
-                        for ((index, flag) in flags.withIndex()) {
+                        for ([index, flag] in flags.withIndex()) {
                             if (index != 0) text(" ")
                             tag(flag.first, flag.second)
                         }
                     }
                     richTextSection {
                         text("Installed by: ", style = TextStyle(bold = true))
+                        val profileInstaller = d.marketplace?.profile?.installerId?.takeIf { isUserId(it) }
                         when {
                             d.marketplace == null -> text("unknown", style = TextStyle(italic = true))
+                            installers.isEmpty() && profileInstaller != null -> user(profileInstaller)
                             installers.isEmpty() -> text("nobody")
                             else -> {
                                 preview(installers) { user(it) }
@@ -904,6 +968,12 @@ object AppInfoViews {
                     richTextSection {
                         text("Requested by: ", style = TextStyle(bold = true))
                         if (d.requesters.isEmpty()) text("nobody") else preview(d.requesters) { safeUser(it) }
+                    }
+                    if (d.managedApps.isNotEmpty()) richTextSection {
+                        text("Manages: ", style = TextStyle(bold = true))
+                        text("${d.managedApps.size} ${if (d.managedApps.size == 1) "app" else "apps"} (")
+                        preview(d.managedApps.map { it.second }) { text(cleanLine(it, 40) ?: "?") }
+                        text(")")
                     }
                     richTextSection {
                         text("Approved by: ", style = TextStyle(bold = true))
@@ -943,7 +1013,7 @@ object AppInfoViews {
         }
         // the history of the focused request is shown in its own section
         val history = if (d.focusRequest == null) AppInfoDetail.HISTORY else null
-        detailButtons(d, *listOfNotNull(AppInfoDetail.INSTALLERS, AppInfoDetail.REQUESTS, history).toTypedArray())
+        detailButtons(d, *listOfNotNull(AppInfoDetail.INSTALLERS, AppInfoDetail.REQUESTS, history, AppInfoDetail.MANAGED_APPS).toTypedArray())
     }
 
     // commands, shortcuts, scopes, mcp servers and channels
@@ -1002,6 +1072,20 @@ object AppInfoViews {
                                 text(" ")
                                 tag("${added.size} new since last approval", TagColor.ORANGE)
                             }
+                        }
+                    }
+                    d.installedEntry?.let { entry ->
+                        val declared = entry.declaredBotScopes.size + entry.declaredUserScopes.size
+                        val granted = market?.profile?.grantedBotScopes.orEmpty()
+                        if (declared > 0 || granted.isNotEmpty() || entry.functionCount > 0 || entry.workflowCount > 0) richTextSection {
+                            text("In Slack: ", style = TextStyle(bold = true))
+                            val parts = buildList {
+                                if (declared > 0) add("${entry.declaredBotScopes.size} bot and ${entry.declaredUserScopes.size} user scopes declared")
+                                if (granted.isNotEmpty()) add("${granted.size} bot scopes granted")
+                                if (entry.functionCount > 0) add("${entry.functionCount} functions")
+                                if (entry.workflowCount > 0) add("${entry.workflowCount} workflows")
+                            }
+                            text(parts.joinToString(", "))
                         }
                     }
                     if (market != null && market.mcpServers.isNotEmpty()) richTextSection {
@@ -1195,6 +1279,39 @@ private fun RichTextObjectDsl.safeUser(userId: String?) {
     if (isUserId(userId)) user(userId!!) else text(cleanLine(userId, 40) ?: "unknown", style = TextStyle(code = true))
 }
 
+// the manager app with a marketplace link (if we know its id)
+private fun RichTextObjectDsl.managerApp(manager: ManagerApp) {
+    val name = cleanLine(manager.name, 80)
+    val id = manager.id?.takeIf { isAppId(it) }
+    when {
+        name != null && id != null -> {
+            link("$MARKETPLACE_URL$id", name)
+            text(" (")
+            text(id, style = TextStyle(code = true))
+            text(")")
+        }
+        id != null -> link("$MARKETPLACE_URL$id", id)
+        name != null -> text(name, style = TextStyle(bold = true))
+        else -> text("an unknown app", style = TextStyle(italic = true))
+    }
+    text(" ")
+    tag("manager app", TagColor.PURPLE)
+}
+
+private fun managerLabel(d: AppDetails, managerId: String): String =
+    d.managerApp?.takeIf { it.id == managerId }?.name?.let { cleanLine(it, 40) } ?: managerId.take(20)
+
+internal fun orgStatusLabel(status: String) = when (status) {
+    "workspace_only" -> "this workspace only"
+    "org_installed" -> "installed for the whole organisation"
+    "org_ready" -> "can be installed for the whole organisation"
+    "org_wide" -> "whole organisation"
+    else -> cleanLine(status.replace('_', ' '), 40) ?: "unknown"
+}
+
+// the admin user this bot acts as (its decisions are made "in this bot")
+private fun authorizedUserId(): String? = runCatching { SharedData.authorizedUserId }.getOrNull()
+
 private fun historyColor(status: String) = when (status.uppercase()) {
     "APPROVED" -> TagColor.GREEN
     "DENIED" -> TagColor.RED
@@ -1254,12 +1371,16 @@ private fun scopeEntry(d: AppDetails, scope: ScopeIdentity, old: Boolean, added:
     d.scopeDescription(scope)?.let { text("\n$it", style = TextStyle(italic = true)) }
 }
 
-internal fun String.isCallbackUrlLabel() = this != "Homepage" && this != "Marketplace"
+internal fun String.isCallbackUrlLabel() = this !in NON_CALLBACK_URL_LABELS
+
+private val NON_CALLBACK_URL_LABELS = setOf("Homepage", "Marketplace", "Support", "Configuration")
 
 // all urls we know of, as (label, url)
 internal fun AppDetails.urls(): List<Pair<String, String>> = buildList {
     appUrl?.let { add("Homepage" to it) }
     add("Marketplace" to "$MARKETPLACE_URL$appId")
+    marketplace?.profile?.supportUrl?.let { add("Support" to it) }
+    marketplace?.profile?.configUrl?.let { add("Configuration" to it) }
     marketplace?.commands.orEmpty().forEach { command ->
         command.url?.let { add("Request URL of ${command.name}" to it) }
     }

@@ -1,0 +1,2 @@
+ALTER TABLE install_request ADD manager_app_id VARCHAR(20) NULL;
+COMMENT ON COLUMN install_request.manager_app_id IS 'The app which manages this app and made the request for it (e.g. ChatGPT or Vercel creating apps for their users)';

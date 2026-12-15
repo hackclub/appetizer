@@ -19,6 +19,7 @@ enum class CollectStep(val label: String) {
     COMMANDS("Loading the command index"),
     HISTORY("Loading the history of the request"),
     MONITOR("Checking the configuration monitoring"),
+    DIRECTORY("Checking the manager app and Slack's org decision"),
     PROFILE("Fetching the app profile from Slack"),
     MARKETPLACE("Reading the marketplace page"),
 }

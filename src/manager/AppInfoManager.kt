@@ -227,6 +227,52 @@ object AppInfoManager {
             isCallsApp = features.flag("isCallsApp"),
             isOrgReadyApp = features.flag("isOrgReadyApp"),
             supportsEnterpriseManagedAuthorization = features.flag("appSupportsEnterpriseManagedAuthorization"),
+            profile = parseProfileDetails(appProfile, additionalInfo),
+        )
+    }
+
+    private val installerPattern = Regex("<@([UW][A-Z0-9]+)>")
+
+    // the parts of apps.profile.get and AppDirectoryAdditionalInfo which are not part of AppInfo
+    // (the same fields slack-apps-info reads in parse-profile.ts and parse-marketplace.ts)
+    private fun parseProfileDetails(profile: JsonObject?, additionalInfo: JsonObject?): AppProfileDetails {
+        val auth = profile?.get("auth")?.jsonObjectOrNull
+        val home = profile?.get("app_home_metadata")?.jsonObjectOrNull
+        val compliance = profile?.get("security_compliance")?.jsonObjectOrNull
+        fun JsonElement?.strings() = this?.jsonArrayOrNull
+            ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull?.takeIf { s -> s.isNotBlank() } }
+            .orEmpty()
+        fun String?.userId() = this?.takeIf { it.isNotBlank() && (it[0] == 'U' || it[0] == 'W') }
+
+        return AppProfileDetails(
+            developerName = profile?.string("developer_name")?.trim()?.takeIf { it.isNotEmpty() },
+            installerId = profile?.string("installation_summary")?.let { installerPattern.find(it)?.groupValues?.get(1) }
+                ?: auth?.string("created_by").userId(),
+            collaboratorIds = profile?.get("owner_ids").strings().filter { it.userId() != null }.distinct(),
+            grantedBotScopes = auth?.get("scopes").strings(),
+            lastAuthorizedAt = auth?.get("date_created")?.jsonPrimitiveOrNull?.let { it.longOrNull ?: it.contentOrNull?.toLongOrNull() },
+            orgStatus = profile?.string("org_status")?.takeIf { it.isNotBlank() },
+            categories = profile?.get("categories")?.let { categories ->
+                // an object of id -> category (sometimes an array)
+                (categories.jsonObjectOrNull?.values ?: categories.jsonArrayOrNull.orEmpty())
+                    .mapNotNull { it.jsonObjectOrNull?.string("name") }
+                    .filter { it.isNotBlank() && it != "Featured" }
+            }.orEmpty(),
+            isDirectoryPublished = profile.flag("is_directory_published"),
+            isDistributed = profile.flag("is_distributed"),
+            isWorkflowApp = profile.flag("is_workflow_app"),
+            isSlackIntegration = profile.flag("is_slack_integration"),
+            isLegacyWorkspaceApp = profile.flag("is_xoxa_app"),
+            homeTabEnabled = home.flag("home_tab_enabled"),
+            messagesTabEnabled = home.flag("messages_tab_enabled"),
+            supportUrl = profile?.string("support_url")?.takeIf { it.isNotBlank() },
+            configUrl = profile?.string("config_url")?.takeIf { it.isNotBlank() },
+            companyLocation = compliance?.string("company_location")?.takeIf { it.isNotBlank() },
+            hasDataRetentionPolicy = !compliance?.string("data_retention_policy").isNullOrBlank(),
+            pricing = additionalInfo?.string("pricing")?.takeIf { it.isNotBlank() },
+            languages = additionalInfo?.get("supportedLanguages").strings(),
+            supportEmail = additionalInfo?.string("supportEmail")?.takeIf { it.isNotBlank() },
+            isSlackOwned = additionalInfo.flag("isSlackOwned"),
         )
     }
 

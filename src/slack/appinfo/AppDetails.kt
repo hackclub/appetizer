@@ -2,6 +2,7 @@ package com.fantamomo.slack.approver.slack.appinfo
 
 import com.fantamomo.slack.approver.App
 import com.fantamomo.slack.approver.data.SharedData
+import com.fantamomo.slack.approver.manager.AppDirectoryManager
 import com.fantamomo.slack.approver.manager.AppInfoManager
 import com.fantamomo.slack.approver.manager.InstallRequestRepository
 import com.fantamomo.slack.approver.model.*
@@ -40,6 +41,14 @@ data class AppDetails(
     val collectedAt: Long = System.currentTimeMillis() / 1000,
     // whether the app is this bot (it can never restrict or uninstall itself)
     val isSelf: Boolean = false,
+    // the entry of admin.apps.installed.list (null if the app is not installed or the list is not loaded yet)
+    val installedEntry: InstalledAppEntry? = null,
+    // the decision of the organisation as Slack has it (also decisions made outside this bot)
+    val orgDecision: OrgDecision? = null,
+    // the app which created and manages this app (e.g. ChatGPT), null if it is not managed
+    val managerApp: ManagerApp? = null,
+    // the apps this app manages (if it is a manager app like ChatGPT), as (appId, name)
+    val managedApps: List<Pair<String, String>> = emptyList(),
 ) {
     val latestRequest: InstallRequestRecord? get() = requests.firstOrNull()
     val focusRequest: InstallRequestRecord? get() = focusRequestId?.let { id -> requests.firstOrNull { it.requestId == id } }
@@ -73,9 +82,10 @@ data class AppDetails(
 
     val requesters: List<String> get() = requests.map { it.userId }.distinct()
 
-    // we can't ask slack who the collaborators of an app are, but every request tells us if the requester is one
+    // apps.profile.get has the collaborators of our own apps, and every request tells us if the requester is one
     val knownCollaborators: List<String>
-        get() = requests.filter { it.isUserAppCollaborator }.map { it.userId }.distinct()
+        get() = (marketplace?.profile?.collaboratorIds.orEmpty() +
+                requests.filter { it.isUserAppCollaborator }.map { it.userId }).distinct()
 
     // who approved the app (manual approvals only, automatic approvals are shown as "automatically")
     val approvers: List<String>
@@ -125,7 +135,7 @@ data class AppDetails(
     // whether we know anything at all about the app (if not, the id is probably wrong)
     val isKnown: Boolean
         get() = requests.isNotEmpty() || marketplace != null || restriction != null || protection != null ||
-                indexedCommands.isNotEmpty() || configMonitor != null
+                indexedCommands.isNotEmpty() || configMonitor != null || installedEntry != null || orgDecision != null
 
     // evaluates a scope against the scope rules (as the latest requester would get it)
     fun scopeAction(scope: ScopeIdentity): RuleAction? {
@@ -354,14 +364,19 @@ object AppDetailsService {
                 own to InstallRequestRepository.findOtherCommandOwners(own.keys, appId)
             }
         }
+        val directory = async {
+            optionalStep(CollectStep.DIRECTORY, DirectoryInfo(), "The manager app and the apps managed by this app could not be loaded") {
+                loadDirectoryInfo(appId)
+            }
+        }
         val monitor = async {
             optionalStep(CollectStep.MONITOR, Optional.EMPTY, "The configuration monitoring state could not be loaded") {
                 Optional(InstallRequestRepository.getConfigMonitorState(appId))
             }
         }
 
-        val (count, loadedRequests) = requests.await()
-        val (restriction, protection, rules) = policy.await()
+        val [count, loadedRequests] = requests.await()
+        val [restriction, protection, rules] = policy.await()
 
         // the history of the focused request, or of the newest one
         val historyRequestId = focusRequestId?.takeIf { id -> loadedRequests.any { it.requestId == id } }
@@ -379,8 +394,12 @@ object AppDetailsService {
             warnings += "The request `$focusRequestId` does not belong to this app."
         }
 
-        val (ownCommands, otherOwners) = commands.await()
+        val [ownCommands, otherOwners] = commands.await()
         val marketplace = marketplaceDeferred.await()
+        val directoryInfo = directory.await()
+        if (AppDirectoryManager.canListInstalled() && !AppDirectoryManager.isInstalledListLoaded()) {
+            warnings += "The list of installed apps is still loading, so the manager app may be missing."
+        }
 
         AppDetails(
             appId = appId,
@@ -398,6 +417,41 @@ object AppDetailsService {
             otherCommandOwners = otherOwners,
             configMonitor = monitor.await().value,
             isSelf = isSelf(appId),
+            installedEntry = directoryInfo.entry,
+            orgDecision = directoryInfo.decision,
+            // the requests know the id of the manager (manager_app_id), the installed list knows its name
+            managerApp = directoryInfo.manager(loadedRequests),
+            managedApps = directoryInfo.managedApps,
+        )
+    }
+
+    private class DirectoryInfo(
+        val entry: InstalledAppEntry? = null,
+        val decision: OrgDecision? = null,
+        val managerFromDirectory: ManagerApp? = null,
+        val managedApps: List<Pair<String, String>> = emptyList(),
+    ) {
+        suspend fun manager(requests: List<InstallRequestRecord>): ManagerApp? {
+            val requestManagerId = requests.firstNotNullOfOrNull { it.managerAppId }
+            if (requestManagerId == null) return managerFromDirectory
+            return AppDirectoryManager.resolveManager(entry?.id, requestManagerId)
+        }
+    }
+
+    // everything from the app directory (in memory) and the apps requested through this app (database)
+    private suspend fun loadDirectoryInfo(appId: String): DirectoryInfo {
+        val entry = AppDirectoryManager.installedApp(appId)
+        val managed = LinkedHashMap<String, String>()
+        InstallRequestRepository.findAppsRequestedVia(appId).forEach { [id, name] -> managed.putIfAbsent(id, name) }
+        // the installed list only has the name of the manager, so only a unique name is trusted
+        if (entry != null && AppDirectoryManager.appIdByName(entry.name) == appId) {
+            AppDirectoryManager.appsManagedBy(entry.name).forEach { managed.putIfAbsent(it.id, it.name) }
+        }
+        return DirectoryInfo(
+            entry = entry,
+            decision = AppDirectoryManager.decision(appId),
+            managerFromDirectory = if (entry?.isManaged == true) AppDirectoryManager.resolveManager(appId, null) else null,
+            managedApps = managed.entries.map { it.key to it.value },
         )
     }
 

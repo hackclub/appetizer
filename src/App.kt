@@ -114,6 +114,10 @@ object App {
         }
 
         launch {
+            // installed apps (incl. which app manages them, e.g. ChatGPT) and Slack's org decisions for the info modal
+            AppDirectoryManager.start()
+        }
+        launch {
             VerificationManager.start()
         }
         launch {

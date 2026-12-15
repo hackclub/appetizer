@@ -2,6 +2,7 @@ package com.fantamomo.slack.approver.slack.appinfo
 
 import com.fantamomo.slack.approver.model.AppDevelopmentType
 import com.fantamomo.slack.approver.model.AppRestrictionType
+import com.fantamomo.slack.approver.model.OrgDecisionStatus
 import com.fantamomo.slack.approver.model.RequestStatus
 import com.fantamomo.slack.approver.model.RuleAction
 import com.fantamomo.slack.approver.utils.blockkit.TagColor
@@ -50,6 +51,26 @@ object AppChecks {
             add(AppCheck("installed_never_requested", CheckLevel.WARNING, "The app is installed, but was never requested through this bot (installed directly by an admin or before the bot existed)."))
         } else if (info?.isInstalled == true && d.requests.none { it.status == RequestStatus.APPROVED }) {
             add(AppCheck("installed_not_approved", CheckLevel.WARNING, "The app is installed, but none of its requests was approved here."))
+        }
+
+        // ---- slack's own decision (made in the admin settings, or by this bot) ----
+        val decision = d.orgDecision
+        if (decision?.status == OrgDecisionStatus.RESTRICTED && d.restriction == null && d.requests.any { it.status == RequestStatus.APPROVED }) {
+            add(AppCheck("slack_restricted_approved_here", CheckLevel.WARNING, "Slack shows the app as restricted for the organisation, but it was approved here."))
+        }
+        if (decision?.status == OrgDecisionStatus.APPROVED && d.restriction?.type == AppRestrictionType.PERMANENT) {
+            add(AppCheck("slack_approved_restricted_here", CheckLevel.WARNING, "Slack shows the app as approved for the organisation, but it is restricted here."))
+        }
+
+        // ---- manager apps ----
+        d.managerApp?.let { manager ->
+            add(AppCheck("managed_by_app", CheckLevel.INFO, "The app was created through ${manager.label.take(60)} and is managed by it, whoever controls that app can change this one."))
+        }
+        if (d.managedApps.isNotEmpty()) {
+            add(AppCheck("manages_apps", CheckLevel.INFO, "This app creates and manages other apps (${plural(d.managedApps.size, "app")} known), approving it lets its users create new apps. (they still need approval)"))
+        }
+        if (d.marketplace?.profile?.isLegacyWorkspaceApp == true) {
+            add(AppCheck("legacy_workspace_app", CheckLevel.INFO, "This is a legacy workspace app (xoxa tokens), Slack no longer supports them."))
         }
 
         // ---- urls ----

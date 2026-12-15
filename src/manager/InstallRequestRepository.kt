@@ -425,7 +425,8 @@ object InstallRequestRepository {
                 optionalScopes = scopes.filter { it.optional }.mapTo(LinkedHashSet()) { it.identity },
                 optionalReviewScopes = scopes.filter { it.optional && it.optionalReview }.mapTo(LinkedHashSet()) { it.identity },
                 excludedScopes = scopes.filter { it.excluded }.mapTo(LinkedHashSet()) { it.identity },
-                scopeDescriptions = scopes.mapNotNull { s -> s.description?.let { s.identity to it } }.toMap()
+                scopeDescriptions = scopes.mapNotNull { s -> s.description?.let { s.identity to it } }.toMap(),
+                managerAppId = row[InstallRequestTable.managerAppId],
             )
         } catch (e: Exception) {
             logger.error("Error mapping row to InstallRequestRecord", e)
@@ -459,6 +460,7 @@ object InstallRequestRepository {
                     it[enterpriseId] = request.enterprise?.id
                     it[message] = request.message?.take(1000)
                     it[isUserAppCollaborator] = request.isUserAppCollaborator
+                    it[managerAppId] = request.managerAppId?.trim()?.takeIf { id -> isManagerAppId(id) }
                     it[requestedAt] = request.dateCreated
                     it[slackResolution] = request.resolution
                         ?.status
@@ -1297,6 +1299,37 @@ object InstallRequestRepository {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger.error("Error occurred while loading the commands of app $appId", e)
+            throw e
+        }
+    }
+
+    // the name of the newest request of an app, null if it was never requested
+    suspend fun getLatestAppName(appId: String): String? = DatabaseManager.transaction {
+        InstallRequestTable.select(InstallRequestTable.appName)
+            .where { InstallRequestTable.appId eq appId }
+            .orderBy(InstallRequestTable.requestedAt, SortOrder.DESC)
+            .limit(1)
+            .toList()
+            .firstOrNull()
+            ?.get(InstallRequestTable.appName)
+    }
+
+    // the apps which were requested through the given manager app (e.g. ChatGPT), as (appId, appName), newest first
+    suspend fun findAppsRequestedVia(managerAppId: String, limit: Int = 200): List<Pair<String, String>> {
+        return try {
+            DatabaseManager.transaction {
+                InstallRequestTable.select(InstallRequestTable.appId, InstallRequestTable.appName)
+                    .where { InstallRequestTable.managerAppId eq managerAppId }
+                    .orderBy(InstallRequestTable.requestedAt, SortOrder.DESC)
+                    .limit(limit * 3)
+                    .toList()
+                    .map { it[InstallRequestTable.appId] to it[InstallRequestTable.appName] }
+                    .distinctBy { it.first }
+                    .take(limit)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            logger.error("Error occurred while finding the apps managed by $managerAppId", e)
             throw e
         }
     }

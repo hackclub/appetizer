@@ -11,7 +11,10 @@ object RateLimits {
     val ADMIN_APPS_APPROVE = create(20)             // https://docs.slack.dev/reference/methods/admin.apps.approve
     val ADMIN_APPS_UNINSTALL = create(20)           // https://docs.slack.dev/reference/methods/admin.apps.uninstall
     val ADMIN_APPS_CLEAR_RESOLUTION = create(20)    // https://docs.slack.dev/reference/methods/admin.apps.clearResolution
-    val CHAT_POST_MESSAGE = create(60)              // https://docs.slack.dev/reference/methods/chat.postMessage
+    val ADMIN_APPS_APPROVED_LIST = create(20)       // https://docs.slack.dev/reference/methods/admin.apps.approved.list
+    val ADMIN_APPS_RESTRICTED_LIST = create(20)     // https://docs.slack.dev/reference/methods/admin.apps.restricted.list
+    val ADMIN_APPS_INSTALLED_LIST = create(20)      // undocumented (client token), the same tier as the other admin.apps.* lists
+    val CHAT_POST_MESSAGE = create(60)             // https://docs.slack.dev/reference/methods/chat.postMessage
     val CHAT_POST_EPHEMERAL = create(100)           // https://docs.slack.dev/reference/methods/chat.postEphemeral
     val CHAT_UPDATE = create(50)                    // https://docs.slack.dev/reference/methods/chat.update
     val CONVERSATION_OPEN = create(50)              // https://docs.slack.dev/reference/methods/conversations.open

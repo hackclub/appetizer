@@ -41,6 +41,8 @@ data class InstallRequestRecord(
     val excludedScopes: Set<ScopeIdentity> = emptySet(),
     // the descriptions of the scopes (from slack)
     val scopeDescriptions: Map<ScopeIdentity, String> = emptyMap(),
+    // the app which manages this app and made the request for it (e.g. ChatGPT or Vercel create apps for their users)
+    val managerAppId: String? = null,
 ) {
     // the scopes which are granted when the request is approved without the given optional scopes
     fun grantedScopes(excluded: Set<ScopeIdentity> = excludedScopes): List<ScopeIdentity> =

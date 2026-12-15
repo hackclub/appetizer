@@ -25,6 +25,7 @@ import com.slack.api.model.kotlin_extension.block.element.RichTextSectionElement
 import io.ktor.http.*
 import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -127,6 +128,25 @@ object SlackWorkflowService {
         text(reason)
     }
 
+    // the manager app (e.g. ChatGPT) with a marketplace link, if we know its id
+    private fun RichTextObjectDsl.managerAppText(manager: ManagerApp) {
+        val id = manager.id?.takeIf { isManagerAppId(it) }
+        val name = manager.name?.replace('\n', ' ')?.trim()?.take(80)?.ifEmpty { null }
+        when {
+            id != null && name != null -> {
+                link(MARKETPLACE_URL + id, name)
+                text(" (")
+                text(id, style = TextStyle(code = true))
+                text(")")
+            }
+            id != null -> link(MARKETPLACE_URL + id, id)
+            name != null -> text(name, style = TextStyle(bold = true))
+            else -> text("an unknown app", style = TextStyle(italic = true))
+        }
+        text(" ")
+        tag("manager app", TagColor.PURPLE)
+    }
+
     suspend fun postInitialReviewMessage(
         request: AppRequested,
         isUserVerified: Boolean,
@@ -137,6 +157,15 @@ object SlackWorkflowService {
     ): String? {
         val appUrl = request.app.appHomepageUrl.ifBlank { request.app.appDirectoryUrl }
         val buttonValue = "${request.id}:$stateId"
+        // e.g. ChatGPT or Vercel, which create (and manage) apps for their users
+        val managerApp = try {
+            AppDirectoryManager.resolveManager(request.app.id, request.managerAppId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn("Could not resolve the manager app of ${request.app.id}", e)
+            request.managerAppId?.let { ManagerApp(it.takeIf { id -> isManagerAppId(id) }, null) }
+        }
 
         val messageTs = SlackManager.sendMessage(Config.SLACK_CHANNEL_REVIEW) {
             header {
@@ -152,6 +181,10 @@ object SlackWorkflowService {
                     }
                     text("\nUser: ", style = TextStyle(bold = true))
                     user(request.user.id)
+                    if (managerApp != null) {
+                        text("\nVia: ", style = TextStyle(bold = true))
+                        managerAppText(managerApp)
+                    }
                     text("\nStatus: ", style = TextStyle(bold = true))
                     emoji(statusEmoji(decision.status))
                     text(" ")
@@ -314,6 +347,11 @@ object SlackWorkflowService {
                         if (request.app.description.isNotBlank()) richTextSection {
                             text("Description: ", style = TextStyle(bold = true))
                             text(request.app.description)
+                        }
+                        if (managerApp != null) richTextSection {
+                            text("Managed by: ", style = TextStyle(bold = true))
+                            managerAppText(managerApp)
+                            text(" - the app was created through it, whoever controls it can change this app")
                         }
                         if (decisionContext.appInfo != null) {
                             richTextSection {
