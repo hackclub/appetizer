@@ -3,6 +3,7 @@ package com.fantamomo.slack.approver.slack.appinfo
 import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.Constants.MARKETPLACE_URL
 import com.fantamomo.slack.approver.data.SharedData
+import com.fantamomo.slack.approver.manager.AppDirectoryManager
 import com.fantamomo.slack.approver.manager.InstallRequestRepository
 import com.fantamomo.slack.approver.manager.SlackManager
 import com.fantamomo.slack.approver.model.AppRestrictionType
@@ -210,11 +211,15 @@ object AppInfoHandler {
         if (details.isSelf && (action == AppAdminAction.RESTRICT || action == AppAdminAction.UNINSTALL)) {
             return "*${esc(details.name)}* is this bot. It can not restrict or uninstall itself, nobody could approve anything afterwards."
         }
+        if (details.isSelf && action == AppAdminAction.CLEAR_RESOLUTION) {
+            return "*${esc(details.name)}* is this bot. It can not clear its own resolution."
+        }
         if (details.protection == null) return null
         return when (action) {
             AppAdminAction.RESTRICT -> "*${esc(details.name)}* is protected and can not be restricted by anyone. Remove the protection first."
             AppAdminAction.UNINSTALL -> "*${esc(details.name)}* is protected and can not be uninstalled by anyone. Remove the protection first."
             AppAdminAction.PROTECT -> "*${esc(details.name)}* is already protected."
+            AppAdminAction.CLEAR_RESOLUTION -> "*${esc(details.name)}* is protected, its resolution can not be cleared. Remove the protection first."
             else -> null
         }
     }
@@ -366,6 +371,16 @@ object AppInfoHandler {
                 if (!InstallRequestRepository.unprotectApp(appId)) return failed("The app was not protected.")
                 log(":unlock: The protection of $appText was removed by <@$userId>$reasonText.")
                 ok("The protection was removed.")
+            }
+
+            AppAdminAction.CLEAR_RESOLUTION -> {
+                if (!SlackManager.clearResolution(appId, enterpriseId = SharedData.enterpriseId)) {
+                    return failed("Slack did not clear the resolution, check the logs.")
+                }
+                AppDirectoryManager.forgetDecision(appId)
+                if (InstallRequestRepository.isAppRestricted(appId)) InstallRequestRepository.unrestrictApp(appId)
+                log(":leftwards_arrow_with_hook: The resolution of $appText was cleared by <@$userId>$reasonText. It is no longer approved or restricted.")
+                ok("The resolution was cleared. The app is no longer approved or restricted.")
             }
         }
     }

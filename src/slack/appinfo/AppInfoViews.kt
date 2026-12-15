@@ -54,6 +54,7 @@ enum class AppAdminAction(val title: String, val submit: String) {
     UNINSTALL("Uninstall App", "Uninstall"),
     PROTECT("Protect App", "Protect"),
     UNPROTECT("Unprotect App", "Unprotect"),
+    CLEAR_RESOLUTION("Clear Resolution", "Clear"),
 }
 
 // one entry of a detail list, rendered as one bullet point
@@ -592,6 +593,12 @@ object AppInfoViews {
 
             AppAdminAction.UNPROTECT ->
                 "This removes the protection of *$name*. Team members can then approve and restrict it again."
+
+            AppAdminAction.CLEAR_RESOLUTION ->
+                ":warning: This clears the resolution of *$name* in Slack: it is no longer approved or restricted for " +
+                        "the organisation, and users have to request it again." +
+                        (d.orgDecision?.let { "\nSlack currently has it as *${it.status.name.lowercase()}*." } ?: "") +
+                        if (details.restriction != null) "\nThe restriction saved by this bot is removed as well." else ""
         }
 
         val reasonOptional = action != AppAdminAction.PROTECT
@@ -1145,6 +1152,10 @@ object AppInfoViews {
                 if (isRestrictEnabled() && !d.isSelf) adminButton(AppAdminAction.RESTRICT, "Restrict", "danger")
                 if (isUninstallEnabled() && !d.isSelf) adminButton(AppAdminAction.UNINSTALL, "Uninstall", "danger")
                 adminButton(AppAdminAction.PROTECT, "Protect", null)
+                // only useful if there is something to clear
+                if (!d.isSelf && (d.orgDecision != null || d.restriction != null)) {
+                    adminButton(AppAdminAction.CLEAR_RESOLUTION, "Clear Resolution", "danger")
+                }
             } else {
                 adminButton(AppAdminAction.UNPROTECT, "Remove Protection", null)
             }
