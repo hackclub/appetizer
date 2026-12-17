@@ -9,7 +9,7 @@ In Slack it is called **App Approver**.
 
 So that not everyone can install apps with every scope. Some of them can be badly abused (e.g. `links:read` or `users:read.email`).
 
-But Slack rules for that!  
+But Slack has rules for that!  
 That is correct, but those rules only check scopes, and we do more than that, e.g.:  
 Allow some scopes only for verified users, and show give the team more infos about apps than Slack does.
 It also allows none-admin users to manage app installation requests.
