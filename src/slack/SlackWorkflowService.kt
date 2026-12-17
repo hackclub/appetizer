@@ -5,7 +5,6 @@ import com.fantamomo.slack.approver.data.Constants
 import com.fantamomo.slack.approver.data.Constants.BULLET
 import com.fantamomo.slack.approver.data.Constants.MARKETPLACE_URL
 import com.fantamomo.slack.approver.data.Settings
-import com.fantamomo.slack.approver.data.SharedData
 import com.fantamomo.slack.approver.decision.DecisionContext
 import com.fantamomo.slack.approver.decision.ScopePolicy
 import com.fantamomo.slack.approver.manager.*
@@ -23,9 +22,9 @@ import com.slack.api.model.kotlin_extension.block.dsl.LayoutBlockDsl
 import com.slack.api.model.kotlin_extension.block.element.ListStyle
 import com.slack.api.model.kotlin_extension.block.element.RichTextSectionElementBuilder
 import io.ktor.http.*
+import kotlinx.coroutines.CancellationException
 import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.CancellationException
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -168,9 +167,9 @@ object SlackWorkflowService {
         }
 
         val messageTs = SlackManager.sendMessage(Config.SLACK_CHANNEL_REVIEW) {
-            header {
-                text("App Installation Request", true)
-            }
+//            header {
+//                text("App Installation Request", true)
+//            }
             richText {
                 richTextSection {
                     text("App: ", style = TextStyle(bold = true))
@@ -554,9 +553,9 @@ object SlackWorkflowService {
         val appUrl = record.appUrl
 
         SlackManager.updateMessage(record.reviewChannelId ?: Config.SLACK_CHANNEL_REVIEW, reviewTs) {
-            header {
-                text("App Installation Request", true)
-            }
+//            header {
+//                text("App Installation Request", true)
+//            }
             richText {
                 richTextSection {
                     text("App: ", style = TextStyle(bold = true))
