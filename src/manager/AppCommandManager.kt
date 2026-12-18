@@ -366,17 +366,26 @@ object AppCommandManager {
             null
         }
 
-        appInfo?.commands?.let { commands.addAll(it) }
+        return mergeCommands(commands, appInfo?.commands.orEmpty())
+    }
 
-        return commands
-            .groupBy { it.name }
-            .map { (name, duplicates) ->
-                SlashCommand(
-                    name = name,
-                    description = duplicates.firstNotEmpty { it.description },
-                    usageHint = duplicates.firstNotEmpty { it.usageHint }
-                )
-            }
+    // requested: the commands of apps.about.info, which reflects the configuration the app is requesting
+    // installed: the commands of apps.profile.get and the marketplace page, which reflect the version that is
+    // currently installed. Those still contain commands the developer has removed in the meantime, so they may only
+    // fill in missing descriptions. They are only used as the command list itself if apps.about.info gave us nothing
+    // (it sometimes returns an empty list for apps which clearly have commands)
+    internal fun mergeCommands(requested: List<SlashCommand>, installed: List<SlashCommand>): List<SlashCommand> {
+        val all = requested + installed
+        val names = (requested.ifEmpty { installed }).map { it.name }.distinctBy { CommandOwnership.normalize(it) }
+        val byName = all.groupBy { CommandOwnership.normalize(it.name) }
+        return names.map { name ->
+            val duplicates = byName[CommandOwnership.normalize(name)].orEmpty()
+            SlashCommand(
+                name = name,
+                description = duplicates.firstNotEmpty { it.description },
+                usageHint = duplicates.firstNotEmpty { it.usageHint }
+            )
+        }
     }
 
     private suspend fun getCommandsIntern(appId: String): MutableList<SlashCommand> {
@@ -445,7 +454,7 @@ object AppCommandManager {
 
         // ok, first shoot missed,
         // the second try (the marketplace page) is done by AppInfoManager, which streams the page instead of loading
-        // the whole page into memory, getCommands merges those commands with ours
+        // the whole page into memory, getCommands falls back to those commands (see mergeCommands)
 
         logger.debug("apps.about.info returned no commands for app $appId: $firstTry")
 
