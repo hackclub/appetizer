@@ -1214,7 +1214,7 @@ object AppInfoViews {
 
     private fun blocks(builder: LayoutBlockDsl.() -> Unit): List<LayoutBlock> = withBlocks(builder)
 
-    private fun modal(
+    internal fun modal(
         title: String,
         blocks: List<LayoutBlock>,
         callbackId: String? = null,
@@ -1273,7 +1273,7 @@ internal fun formatDate(epochSeconds: Long, withTime: Boolean = false): String {
 }
 
 // renders the date in the time zone of the viewer (rich text), broken timestamps are shown as "unknown date"
-private fun RichTextObjectDsl.date(epochSeconds: Long, withTime: Boolean = false) {
+internal fun RichTextObjectDsl.date(epochSeconds: Long, withTime: Boolean = false) {
     val seconds = plausibleEpochSeconds(epochSeconds)
     if (seconds == null) {
         text("unknown date", style = TextStyle(italic = true))
@@ -1335,7 +1335,7 @@ internal fun threadUrl(channel: String?, ts: String): String =
     "https://slack.com/archives/${channel ?: Config.SLACK_CHANNEL_REVIEW}/p${ts.replace(".", "")}"
 
 // the same status tag as in the review message and the app home
-private fun RichTextObjectDsl.statusTag(req: InstallRequestRecord) {
+internal fun RichTextObjectDsl.statusTag(req: InstallRequestRecord) {
     if (req.status == RequestStatus.DENIED && req.resolution == null) {
         tag("Denied automatically", TagColor.RED)
     } else {

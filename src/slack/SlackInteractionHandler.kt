@@ -11,6 +11,7 @@ import com.fantamomo.slack.approver.manager.VerificationManager
 import com.fantamomo.slack.approver.model.*
 import com.fantamomo.slack.approver.slack.appinfo.AppDetailsService
 import com.fantamomo.slack.approver.slack.appinfo.AppInfoHandler
+import com.fantamomo.slack.approver.slack.appinfo.UserAppsHandler
 import com.fantamomo.slack.approver.slack.appinfo.AppInfoViews
 import com.fantamomo.slack.approver.slack.appinfo.AppLookup
 import com.fantamomo.slack.approver.utils.ExpiringCache
@@ -157,6 +158,22 @@ object SlackInteractionHandler {
             return
         }
         logger.debug("Received slash command: $text")
+        if (subcommand == "user" || subcommand == "apps") {
+            val target = CommandManager.parseUser(text.trim().split(Regex("\\s+")).getOrNull(1))
+            if (target == null) {
+                SlackManager.sendEphemeral(responseUrl) {
+                    section { markdownText("${CommandManager.USER_USAGE} Usage: `${Config.SLACK_SLASH_COMMAND} user <user>`") }
+                }
+                return
+            }
+            val triggerId = jsonObject["trigger_id"]?.jsonPrimitive?.contentOrNull
+            if (triggerId.isNullOrBlank()) {
+                logger.warn("Slash command without trigger_id, can not open the user apps modal")
+                return
+            }
+            UserAppsHandler.open(userId, triggerId, target)
+            return
+        }
         CommandManager.execute(responseUrl, text.trim().split(Regex("\\s+")), userId)
     }
 
@@ -178,6 +195,9 @@ object SlackInteractionHandler {
             val stateId = parts.getOrNull(1)
 
             if (AppInfoHandler.handleBlockAction(userId, triggerId, actionId, value, json["view"] as? JsonObject)) {
+                continue
+            }
+            if (UserAppsHandler.handleBlockAction(userId, triggerId, actionId, action, json["view"] as? JsonObject)) {
                 continue
             }
 

@@ -1166,7 +1166,7 @@ object SlackWorkflowService {
                     style(ListStyle.BULLET)
                     richTextSection {
                         text("user <user>", style = TextStyle(code = true))
-                        text(": Shows all apps a user requested, installed or authorized")
+                        text(": Opens a modal with all apps a user requested, installed or authorized")
                     }
                 }
 

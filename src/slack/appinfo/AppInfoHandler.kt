@@ -78,6 +78,25 @@ object AppInfoHandler {
         }
     }
 
+    // pushes the info modal of the app on top of another modal (e.g. the user apps modal)
+    suspend fun push(userId: String, triggerId: String, appId: String) {
+        val cached = AppDetailsService.getCached(appId)
+        val viewer = viewer(userId)
+        if (!viewer.isTeam) {
+            SlackWorkflowService.openUnauthorizedMessage(triggerId)
+            return
+        }
+        if (cached != null) {
+            SlackManager.pushView(triggerId, AppInfoViews.mainModal(cached, viewer))
+            return
+        }
+        pushWithProgress(triggerId, AppInfoViews.Metadata(appId, null)) { progress ->
+            val details = load(AppInfoViews.Metadata(appId, null), progress)
+            if (details.isKnown) AppInfoViews.mainModal(details, viewer)
+            else AppInfoViews.unknownAppModal(details.appId, details.warnings)
+        }
+    }
+
     // the user submitted the lookup modal
     suspend fun handleLookupSubmit(userId: String, triggerId: String, values: JsonObject?) {
         val input = ((values?.get("lookup_block") as? JsonObject)?.get("lookup_input") as? JsonObject)

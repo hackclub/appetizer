@@ -146,14 +146,15 @@ There are also **user rules**, which only apply to one user and win over the sco
 | `/app-approver team remove <user>` | Admins          | Removes a user from the team                     |
 | `/app-approver settings`           | Admins          | Shows and changes settings at runtime            |
 | `/app-approver threads`            | Admins          | Lists open threads in the review channel         |
-| `/app-approver user <user>`        | Admins          | Shows all apps a user requested, installed or authorized (see below) |
+| `/app-approver user <user>`        | Admins          | Opens a modal with all apps a user requested, installed or authorized (see below) |
 | `/app-approver anchor refresh`     | Admins          | Posts the anchor message in the review channel again |
 | `/app-approver help`               | Admins          | Shows all commands                               |
 
 `<app>` can be an app id, a bot id, a bot mention, a marketplace link or just the name of the app.
 `<user>` can be a user id like `U0123456789` or a mention like `@user`.
 
-`user <user>` combines three sources: the requests in our database, the apps Slack says the user installed
+`user <user>` opens a modal (like `info <app>`) with buttons for the installed / authorized apps, the requested apps and all requests,
+and a menu that opens the info modal of any of the apps. It combines three sources: the requests in our database, the apps Slack says the user installed
 (`admin.apps.installed.list` with `user_id`, asked when the command is used) and the apps the user authorized.
 Slack can not list the authorizations of one user, but the marketplace page of every app lists the users who authorized it.
 So the bot reads the page of every installed app in the background (one page every 2 seconds, every app again after 12 hours) and stores the result in the database (`app_authorization`).
