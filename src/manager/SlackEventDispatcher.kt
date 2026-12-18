@@ -24,12 +24,16 @@ object SlackEventDispatcher {
                     AppManager.incomingAppRequest(SharedData.json.decodeFromJsonElement(AppRequested.serializer(), element))
                 }
 
-                "app_installed" -> AppChangeManager.onAppInstalled(
-                    appId = event.string("app_id") ?: return logger.info("Received app_installed without app_id"),
-                    appName = event.string("app_name"),
-                    userId = event.string("user_id"),
-                    teamId = event.string("team_id"),
-                )
+                "app_installed" -> {
+                    val appId = event.string("app_id") ?: return logger.info("Received app_installed without app_id")
+                    UserAppsIndex.refreshSoon(appId)
+                    AppChangeManager.onAppInstalled(
+                        appId = appId,
+                        appName = event.string("app_name"),
+                        userId = event.string("user_id"),
+                        teamId = event.string("team_id"),
+                    )
+                }
 
                 "app_home_opened" -> {
                     val userId = event.string("user")

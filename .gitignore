@@ -4,3 +4,4 @@
 config.properties
 .knot/
 .git-old
+/.env

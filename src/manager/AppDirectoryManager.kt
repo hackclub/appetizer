@@ -7,6 +7,7 @@ import com.fantamomo.slack.approver.model.InstalledAppEntry
 import com.fantamomo.slack.approver.model.ManagerApp
 import com.fantamomo.slack.approver.model.OrgDecision
 import com.fantamomo.slack.approver.model.OrgDecisionStatus
+import com.fantamomo.slack.approver.model.UserInstalledApps
 import com.fantamomo.slack.approver.slack.SlackClientSession
 import com.fantamomo.slack.approver.slack.SlackClientSession.sessionCookie
 import com.fantamomo.slack.approver.utils.RateLimitAvoider
@@ -74,6 +75,9 @@ object AppDirectoryManager {
     fun canListInstalled() = SharedData.validClientTokens
 
     fun installedApp(appId: String): InstalledAppEntry? = installed[appId]
+
+    // the ids of all installed apps (the last synced snapshot)
+    fun installedAppIds(): Set<String> = installed.keys
 
     fun decision(appId: String): OrgDecision? = decisions[appId]
 
@@ -192,6 +196,24 @@ object AppDirectoryManager {
             functionCount = (app["functions"] as? JsonArray)?.size ?: 0,
             workflowCount = (app["workflows"] as? JsonArray)?.size ?: 0,
         )
+    }
+
+    // The apps one user installed: admin.apps.installed.list filtered with user_id (what Slack's own member profile
+    // shows). Asked on demand, the list of one user is short. Null if it could not be loaded at all
+    suspend fun installedAppsForUser(userId: String): UserInstalledApps? {
+        if (!canListInstalled()) return null
+        val result = LinkedHashMap<String, InstalledAppEntry>()
+        val complete = forEachEntry(
+            method = "admin.apps.installed.list",
+            key = "apps",
+            limiter = RateLimits.ADMIN_APPS_INSTALLED_LIST,
+            params = mapOf("legacy_integrations" to "false", "user_id" to userId),
+            client = true,
+        ) { app ->
+            parseInstalled(app)?.let { result[it.id] = it }
+        }
+        if (!complete && result.isEmpty()) return null
+        return UserInstalledApps(result.values.toList(), complete)
     }
 
     // ---- admin.apps.approved.list / admin.apps.restricted.list ----

@@ -120,6 +120,10 @@ object App {
             AppDirectoryManager.start()
         }
         launch {
+            // who authorized which app (marketplace pages of all installed apps), for the `user` command
+            UserAppsIndex.start()
+        }
+        launch {
             VerificationManager.start()
         }
         launch {

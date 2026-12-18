@@ -3,11 +3,16 @@ package com.fantamomo.slack.approver.manager
 import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.data.Constants.BULLET
 import com.fantamomo.slack.approver.data.Settings
+import com.fantamomo.slack.approver.model.InstallRequestRecord
 import com.fantamomo.slack.approver.model.RestrictionLevel
 import com.fantamomo.slack.approver.model.RuleAction
 import com.fantamomo.slack.approver.model.RuleUserTarget
 import com.fantamomo.slack.approver.model.ScopeType
+import com.fantamomo.slack.approver.model.UserInstalledApps
 import com.fantamomo.slack.approver.slack.SlackWorkflowService
+import com.fantamomo.slack.approver.slack.appinfo.cleanLine
+import com.fantamomo.slack.approver.slack.appinfo.esc
+import com.fantamomo.slack.approver.slack.appinfo.formatDate
 import io.ktor.http.*
 import kotlinx.coroutines.CancellationException
 import org.slf4j.LoggerFactory
@@ -33,6 +38,7 @@ object CommandManager {
                 "settings", "setting" -> settings(responseUrl, rest)
                 "threads", "thread" -> threads(responseUrl, rest, userId)
                 "anchor" -> anchor(responseUrl, rest)
+                "user", "apps" -> userApps(responseUrl, rest)
                 else -> reply(responseUrl, ":question: Unknown command `${args.first().take(40).replace("`", "'")}`. Use `${Config.SLACK_SLASH_COMMAND} help` to see all commands.")
             }
         } catch (e: CancellationException) {
@@ -212,6 +218,127 @@ object CommandManager {
 
             else -> reply(url, ":question: Usage: `anchor [refresh]`")
         }
+    }
+
+    private const val MAX_USER_REQUESTS = 500
+
+    // all apps the user requested (our database), installed (admin.apps.installed.list with user_id, asked now) and
+    // authorized (the marketplace pages, see UserAppsIndex)
+    private suspend fun userApps(url: Url, args: List<String>) {
+        val target = parseUser(args.firstOrNull()) ?: return reply(url, "$USER_USAGE Usage: `user <user>`")
+        val requests = InstallRequestRepository.getUserRequests(target, limit = MAX_USER_REQUESTS)
+        val installed = try {
+            AppDirectoryManager.installedAppsForUser(target)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn("Could not load the installed apps of {}", target, e)
+            null
+        }
+        val sections = userAppsSections(
+            userId = target,
+            requests = requests,
+            requestLimitReached = requests.size >= MAX_USER_REQUESTS,
+            installed = installed,
+            installedAvailable = AppDirectoryManager.canListInstalled(),
+            authorizations = UserAppsIndex.authorizationsOf(target),
+            index = if (UserAppsIndex.canBeUsed()) UserAppsIndex.status() else null,
+            appName = { AppDirectoryManager.installedApp(it)?.name },
+        )
+        SlackManager.sendEphemeral(url) {
+            for (text in sections) section { markdownText(text) }
+        }
+    }
+
+    // Slack allows 50 blocks in a message and 3000 characters in a section
+    private const val MAX_SECTIONS = 45
+    private const val MAX_SECTION_LENGTH = 2900
+
+    // the text of the reply to `user <user>`, one entry per section block. Pure, so it can be tested
+    internal fun userAppsSections(
+        userId: String,
+        requests: List<InstallRequestRecord>,
+        requestLimitReached: Boolean,
+        installed: UserInstalledApps?,
+        installedAvailable: Boolean,
+        authorizations: List<UserAppsIndex.Authorization>,
+        index: UserAppsIndex.Status?,
+        appName: (String) -> String?,
+    ): List<String> {
+        fun name(appId: String, known: String?): String =
+            cleanLine(known ?: appName(appId))?.let { "*${esc(it)}*" } ?: "_unknown app_"
+
+        val lines = mutableListOf<String>()
+        lines += "*Apps of <@$userId>*"
+
+        // ---- requested ----
+        val byApp = requests.groupBy { it.appId } // newest request first, the order of the map follows it
+        lines += ""
+        lines += "*Requested (${byApp.size} app${if (byApp.size == 1) "" else "s"}, ${requests.size} request${if (requests.size == 1) "" else "s"}${if (requestLimitReached) ", only the newest $MAX_USER_REQUESTS" else ""}):*"
+        if (byApp.isEmpty()) lines += "_No requests._"
+        for ((appId, appRequests) in byApp) {
+            val latest = appRequests.first()
+            val status = ":${SlackWorkflowService.statusEmoji(latest.status)}: ${SlackWorkflowService.statusLabel(latest.status, latest.resolution)}"
+            val more = if (appRequests.size > 1) " (${appRequests.size} requests)" else ""
+            lines += "$BULLET ${name(appId, latest.appName)} `$appId`: $status, ${formatDate(latest.requestedAt)}$more"
+        }
+
+        // ---- installed / authorized ----
+        val installedById = installed?.apps.orEmpty().associateBy { it.id }
+        val authorizedById = authorizations.associateBy { it.appId }
+        val ids = (authorizations.map { it.appId } + installedById.keys).distinct()
+        lines += ""
+        lines += "*Installed / authorized (${ids.size} app${if (ids.size == 1) "" else "s"}):*"
+        if (ids.isEmpty()) lines += "_None found._"
+        for (appId in ids) {
+            val tags = buildList {
+                if (appId in installedById) add("installed")
+                authorizedById[appId]?.let { auth -> add("authorized" + (auth.date?.let { " ${formatDate(it)}" } ?: "")) }
+                if (appId in byApp) add("requested")
+            }
+            val known = installedById[appId]?.name ?: byApp[appId]?.first()?.appName
+            lines += "$BULLET ${name(appId, known)} `$appId`: ${tags.joinToString(", ")}"
+        }
+
+        // ---- where the data comes from ----
+        lines += ""
+        lines += when {
+            !installedAvailable -> ":information_source: Installed apps need the client tokens, they are not configured (or not valid)."
+            installed == null -> ":warning: Slack's list of the apps the user installed could not be loaded."
+            !installed.complete -> ":warning: Slack's list of the apps the user installed could only be loaded partly."
+            else -> ":information_source: _installed_ comes from Slack (just now)."
+        }
+        lines += when {
+            index == null -> ":information_source: Authorizations need the client tokens, they are not configured (or not valid)."
+            index.total == 0 ->
+                ":hourglass_flowing_sand: _authorized_ comes from the marketplace pages, the list of installed apps is not loaded yet (a few minutes after startup)."
+            index.checked < index.total ->
+                ":hourglass_flowing_sand: _authorized_ comes from the marketplace pages, ${index.checked} of ${index.total} installed apps are read so far" +
+                        (if (index.running) " (still reading)" else "") + ", so apps can be missing."
+            else -> ":information_source: _authorized_ comes from the marketplace pages of all ${index.total} installed apps" +
+                    (index.oldestCheck?.let { ", the oldest was read ${formatDate(it.epochSeconds, withTime = true)}" } ?: "") + "."
+        }
+
+        // ---- split into sections ----
+        val sections = mutableListOf<String>()
+        val current = StringBuilder()
+        var left = lines.size
+        for (line in lines) {
+            if (current.isNotEmpty() && current.length + line.length + 1 > MAX_SECTION_LENGTH) {
+                if (sections.size == MAX_SECTIONS - 1) {
+                    current.append("\n_…and $left more lines, the message is too long._")
+                    break
+                }
+                sections += current.toString()
+                current.clear()
+            }
+            if (current.isNotEmpty()) current.append('\n')
+            current.append(line.take(MAX_SECTION_LENGTH))
+            left--
+        }
+        if (current.isNotEmpty()) sections += current.toString()
+        // a section can not be empty, blank lines at the start of one are dropped
+        return sections.map { it.trim('\n').ifEmpty { " " } }
     }
 
     private suspend fun team(url: Url, args: List<String>) {

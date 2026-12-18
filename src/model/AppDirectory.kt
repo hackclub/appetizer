@@ -19,6 +19,9 @@ data class InstalledAppEntry(
     val workflowCount: Int,
 )
 
+// the apps one user installed (admin.apps.installed.list with user_id), complete is false if a page failed
+data class UserInstalledApps(val apps: List<InstalledAppEntry>, val complete: Boolean)
+
 enum class OrgDecisionStatus { APPROVED, RESTRICTED }
 
 // the decision of the organisation as Slack has it (admin.apps.approved.list / admin.apps.restricted.list),

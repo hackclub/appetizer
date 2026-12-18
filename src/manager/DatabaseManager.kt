@@ -110,6 +110,8 @@ object DatabaseManager {
                     ReviewThreadTable,
                     ApprovalMessageTable,
                     ScopeCatalogTable,
+                    AppAuthorizationTable,
+                    AppAuthorizationCheckTable,
                 )
                 MigrationTable.batchInsert(migrationFiles) {
                     this[MigrationTable.migration] = it

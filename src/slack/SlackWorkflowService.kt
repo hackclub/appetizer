@@ -57,7 +57,7 @@ object SlackWorkflowService {
     private fun isScopeInfoScreenEnabled(): Boolean =
         SettingsManager.bool(Settings.SCOPE_INFO_SCREEN)
 
-    private fun statusEmoji(status: RequestStatus): String = when (status) {
+    internal fun statusEmoji(status: RequestStatus): String = when (status) {
         RequestStatus.PENDING_REVIEW -> "hourglass_flowing_sand"
         RequestStatus.APPROVED -> "white_check_mark"
         RequestStatus.DENIED -> "no_entry_sign"
@@ -1159,6 +1159,14 @@ object SlackWorkflowService {
                     richTextSection {
                         text("reopen <link>", style = TextStyle(code = true))
                         text(": Opens a done thread again, or starts tracking a thread")
+                    }
+                }
+
+                richTextList {
+                    style(ListStyle.BULLET)
+                    richTextSection {
+                        text("user <user>", style = TextStyle(code = true))
+                        text(": Shows all apps a user requested, installed or authorized")
                     }
                 }
 

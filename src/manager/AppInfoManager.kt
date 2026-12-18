@@ -153,18 +153,7 @@ object AppInfoManager {
         val botUserId = botUser?.get("id")?.jsonPrimitiveOrNull?.contentOrNull
             ?.takeIf { it.isNotBlank() && (it[0] == 'U' || it[0] == 'W') }
 
-        val authorizationList = authorizations?.get("authorizations")?.jsonArrayOrNull
-            ?.mapNotNull { it.jsonObjectOrNull }
-            ?.map { auth ->
-                AppAuthorization(
-                    userId = auth.string("encodedUserLink")?.takeIf { it.isNotBlank() },
-                    userDisplayName = auth.string("userDisplayName")?.takeIf { it.isNotBlank() },
-                    date = auth["date"]?.jsonPrimitiveOrNull?.longOrNull,
-                    description = auth.string("fullDescription")?.trim()?.takeIf { it.isNotBlank() },
-                )
-            }
-            ?.filter { it.userId != botUserId }
-            .orEmpty()
+        val authorizationList = parseAuthorizations(authorizations).filter { it.userId != botUserId }
 
         val commandDetails = buildList {
             appProfile?.get("commands")?.jsonObjectOrNull?.values
@@ -231,6 +220,44 @@ object AppInfoManager {
             supportsEnterpriseManagedAuthorization = features.flag("appSupportsEnterpriseManagedAuthorization"),
             profile = parseProfileDetails(appProfile, additionalInfo),
         )
+    }
+
+    // the users who authorized (installed) the app, from the AppDirectoryAuthorizations component
+    private fun parseAuthorizations(component: JsonObject?): List<AppAuthorization> =
+        component?.get("authorizations")?.jsonArrayOrNull
+            ?.mapNotNull { it.jsonObjectOrNull }
+            ?.map { auth ->
+                AppAuthorization(
+                    userId = auth.string("encodedUserLink")?.takeIf { it.isNotBlank() },
+                    userDisplayName = auth.string("userDisplayName")?.takeIf { it.isNotBlank() },
+                    date = auth["date"]?.jsonPrimitiveOrNull?.longOrNull,
+                    description = auth.string("fullDescription")?.trim()?.takeIf { it.isNotBlank() },
+                )
+            }
+            .orEmpty()
+
+    private val AUTHORIZATION_COMPONENTS = setOf("AppDirectoryAuthorizations")
+
+    // Only the users who authorized the app, read from its marketplace page (the rest of the page is skipped).
+    // Used by UserAppsIndex, which reads the page of every installed app. Empty if the app has no page (deleted or not
+    // visible for us), null if the page could not be read (then the caller keeps what it knew before)
+    suspend fun getAuthorizations(id: String): List<AppAuthorization>? {
+        require(id.isNotBlank()) { "id cannot be blank" }
+        require(id.startsWith("A")) { "id must start with A" }
+        require(canBeUsed()) { "Client tokens are not valid" }
+
+        return try {
+            // without the component the page is not what we expect (e.g. the login page of an expired session)
+            val component = marketplaceData(id, AUTHORIZATION_COMPONENTS)["AppDirectoryAuthorizations"] ?: return null
+            parseAuthorizations(component)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: AppNotFoundException) {
+            emptyList()
+        } catch (e: Exception) {
+            logger.debug("Could not read the authorizations of {}: {}", id, e.message)
+            null
+        }
     }
 
     private val installerPattern = Regex("<@([UW][A-Z0-9]+)>")
@@ -377,30 +404,72 @@ object AppInfoManager {
             ?: throw IllegalStateException("apps.profile.get returned no app_profile")
     }
 
-    private suspend fun marketplaceData(id: String): Map<String, JsonObject> {
-        val url = Constants.MARKETPLACE_URL + id
+    // Slack moved parts of the page (12/2026): the Configuration tab, with AppDirectoryAuthorizations (and
+    // AppDirectoryBotUser), is loaded lazily from the `configPanelUrl` of this component
+    // (/marketplace/<id>-<slug>?config_panel=1). Components missing on the page are read from there.
+    private const val CONFIG_PANEL = "AppDetailConfigPanel"
 
+    private suspend fun marketplaceData(id: String, needed: Set<String> = NEEDED_COMPONENTS): Map<String, JsonObject> {
+        val page = readComponents(Constants.MARKETPLACE_URL + id, id, needed + CONFIG_PANEL, isPage = true)
+        val components = page.filterKeys { it in needed }.toMutableMap()
+        val missing = needed - components.keys
+        val panelUrl = page[CONFIG_PANEL]?.get("configPanelUrl")?.jsonPrimitiveOrNull?.contentOrNull
+        if (missing.isNotEmpty() && panelUrl != null) {
+            val absolute = if (panelUrl.startsWith("http")) panelUrl else "https://slack.com$panelUrl"
+            try {
+                components += readComponents(absolute, id, missing, isPage = false)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // the page itself was read, its components are still worth returning
+                logger.debug("Could not read the configuration panel of {}: {}", id, e.message)
+            }
+        }
+        logger.debug("Found ${components.size} automount components for $id")
+        return components
+    }
+
+    // the automount components in [needed] of one page; the page is streamed and only those are kept
+    private suspend fun readComponents(url: String, id: String, needed: Set<String>, isPage: Boolean): Map<String, JsonObject> {
         val response = SharedData.httpClient.get(url) {
             if (SharedData.rawDCookie) {
                 header("Cookie", "d=${Config.SLACK_SESSION_COOKIE}")
             } else {
                 cookie("d", Config.SLACK_SESSION_COOKIE)
             }
+            header(HttpHeaders.Accept, "text/html,application/xhtml+xml")
         }
 
-        if (response.status == HttpStatusCode.NotFound) {
+        if (response.status == HttpStatusCode.NotFound && isPage) {
             // deleted apps, and apps that are not installed or listed anywhere, have no marketplace page
             throw AppNotFoundException(id, "marketplace")
         }
         if (!response.status.isSuccess()) {
-            throw IllegalStateException("the marketplace page returned ${response.status}")
+            throw IllegalStateException("${if (isPage) "the marketplace page" else "the configuration panel"} returned ${response.status}")
         }
 
+        // the panel may come as JSON that wraps the HTML (its quotes are escaped there), it is small
+        if (response.contentType()?.match(ContentType.Application.Json) == true) {
+            val body = response.bodyAsText()
+            val texts = runCatching { jsonStrings(SharedData.json.parseToJsonElement(body)) }.getOrDefault(listOf(body))
+            return buildMap {
+                for (text in texts) putAll(componentsIn(ByteReadChannel(text), id, needed - keys))
+            }
+        }
+        return componentsIn(response.bodyAsChannel(), id, needed)
+    }
+
+    private fun jsonStrings(element: JsonElement): List<String> = when (element) {
+        is JsonPrimitive -> if (element.isString) listOf(element.content) else emptyList()
+        is JsonArray -> element.flatMap(::jsonStrings)
+        is JsonObject -> element.values.flatMap(::jsonStrings)
+    }
+
+    private suspend fun componentsIn(channel: ByteReadChannel, id: String, needed: Set<String>): Map<String, JsonObject> {
         val components = mutableMapOf<String, JsonObject>()
+        if (needed.isEmpty()) return components
 
-        val channel = response.bodyAsChannel()
-
-        while (!channel.isClosedForRead && components.size < NEEDED_COMPONENTS.size) {
+        while (!channel.isClosedForRead && components.size < needed.size) {
             try {
                 channel.findString(COMPONENT_START) || break
 
@@ -414,7 +483,7 @@ object AppInfoManager {
                     continue
                 }
 
-                if (componentName !in NEEDED_COMPONENTS) {
+                if (componentName !in needed) {
                     // we don't need it, so we don't even store it
                     channel.skipUntil('"'.code.toByte())
                     continue
@@ -441,9 +510,6 @@ object AppInfoManager {
 
         // we stop reading as soon as we have everything, so cancel the rest of the download
         channel.cancel(null)
-
-        logger.debug("Found ${components.size} automount components for $id")
-
         return components
     }
 
