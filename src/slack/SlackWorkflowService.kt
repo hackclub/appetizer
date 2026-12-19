@@ -1062,6 +1062,13 @@ object SlackWorkflowService {
                 richTextList {
                     style(ListStyle.BULLET)
                     richTextSection {
+                        text("command </command>", style = TextStyle(code = true))
+                        text(": Shows which app receives a slash command now, and every app which registered it before (team members can use this too)")
+                    }
+                }
+                richTextList {
+                    style(ListStyle.BULLET)
+                    richTextSection {
                         text("team", style = TextStyle(code = true))
                         text(": Shows all team members")
                     }

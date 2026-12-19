@@ -141,6 +141,7 @@ There are also **user rules**, which only apply to one user and win over the sco
 | Command                            | Who             | Description                                      |
 |------------------------------------|-----------------|-----------------------------------------------------------------------|
 | `/app-approver info <app>`         | Admins and team | Shows everything the bot knows about an app (and it knows a lot)      |
+| `/app-approver command </command>` | Admins and team | Shows which app receives a slash command now, and all apps that registered it before (see below) |
 | `/app-approver team`               | Admins          | Shows all team members                           |
 | `/app-approver team add <user>`    | Admins          | Adds a user to the team                          |
 | `/app-approver team remove <user>` | Admins          | Removes a user from the team                     |
@@ -159,6 +160,11 @@ and a menu that opens the info modal of any of the apps. It combines three sourc
 Slack can not list the authorizations of one user, but the marketplace page of every app lists the users who authorized it.
 So the bot reads the page of every installed app in the background (one page every 2 seconds, every app again after 12 hours) and stores the result in the database (`app_authorization`).
 With thousands of installed apps the first round takes hours, until then authorizations can be missing. After a restart it continues where it stopped. Installed and authorized apps need the client tokens.
+
+`command </command>` opens a modal with the app that currently receives the command (or Slack itself for built-in commands),
+the apps that owned it before (they removed it, were uninstalled or another app was installed later with the same command)
+and the apps that only had it in an install request. It is based on the command index in the database (`app_commands`),
+so commands that were removed before the bot started tracking them are not known.
 
 ### Settings
 

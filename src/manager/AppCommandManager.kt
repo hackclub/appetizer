@@ -495,6 +495,21 @@ object AppCommandManager {
         }
     }
 
+    // every app we know of for the command: the owner, previous owners and apps which only requested it
+    suspend fun registrations(command: String): CommandOwnership.Registrations {
+        val normalized = CommandOwnership.normalize(command)
+        val rows = DatabaseManager.transaction {
+            AppCommandsTable.selectAll()
+                .where { AppCommandsTable.command eq normalized }
+                .map { it.toOwnerRow() }
+                .toList()
+        }
+        return CommandOwnership.registrations(rows)
+    }
+
+    // the "app" of built-in Slack commands (e.g. /remind)
+    fun isCore(app: String) = app == CORE
+
     suspend fun isCommandFree(command: String): Boolean = activeRows(listOf(command)).isEmpty()
 
     suspend fun commandOwnedBy(command: String): String? =

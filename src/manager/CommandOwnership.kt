@@ -64,6 +64,43 @@ object CommandOwnership {
             .filter { (_, owner) -> owner != appId }
     }
 
+    // every app we know of for one command, see registrations()
+    data class Registrations(
+        // the app which receives the command now (CORE for a built-in Slack command), null if nobody has it
+        val owner: CommandOwnerRow?,
+        // other rows which are still marked active (only with data from before the ownership fix)
+        val alsoActive: List<CommandOwnerRow>,
+        // apps which owned the command before: they removed it, were uninstalled or another app took it over.
+        // newest change first
+        val previous: List<CommandOwnerRow>,
+        // apps which had the command in a request, but never owned it (as far as we know)
+        val requested: List<CommandOwnerRow>,
+    ) {
+        val isEmpty get() = owner == null && alsoActive.isEmpty() && previous.isEmpty() && requested.isEmpty()
+    }
+
+    // sorts all rows of one command (the caller only passes rows of that command)
+    fun registrations(rows: Collection<CommandOwnerRow>): Registrations {
+        val owner = pickOwner(rows)
+        val newestFirst = compareByDescending<CommandOwnerRow> { it.updatedAt ?: Instant.DISTANT_PAST }.thenBy { it.app }
+        val others = rows.filter { it !== owner && it.app != owner?.app }
+        return Registrations(
+            owner = owner,
+            alsoActive = others.filter { it.active }.sortedWith(newestFirst),
+            previous = others.filter { !it.active && it.source != CommandOwnerSource.INDEX }.sortedWith(newestFirst),
+            requested = others.filter { !it.active && it.source == CommandOwnerSource.INDEX }.sortedWith(newestFirst),
+        )
+    }
+
+    private val COMMAND = Regex("^/[^\\s/<>|`*]{1,31}$")
+
+    // a command typed by a user ("/foo", "foo", "`/Foo`"), normalized, null if it can not be a slash command
+    fun parseCommand(input: String?): String? {
+        val value = input?.trim()?.removeSurrounding("`")?.trim() ?: return null
+        val command = normalize(if (value.startsWith('/')) value else "/$value")
+        return command.takeIf { COMMAND.matches(it) }
+    }
+
     data class SnapshotPlan(
         // command -> the app which should be the (only) active owner
         val owners: Map<String, String>,

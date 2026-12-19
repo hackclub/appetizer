@@ -4,6 +4,7 @@ import com.fantamomo.slack.approver.data.Config
 import com.fantamomo.slack.approver.manager.ApprovalsChannelManager
 import com.fantamomo.slack.approver.manager.ReviewAnchorManager
 import com.fantamomo.slack.approver.manager.CommandManager
+import com.fantamomo.slack.approver.manager.CommandOwnership
 import com.fantamomo.slack.approver.manager.InstallRequestRepository
 import com.fantamomo.slack.approver.manager.SlackManager
 import com.fantamomo.slack.approver.manager.SlackScopeCatalog
@@ -11,6 +12,7 @@ import com.fantamomo.slack.approver.manager.VerificationManager
 import com.fantamomo.slack.approver.model.*
 import com.fantamomo.slack.approver.slack.appinfo.AppDetailsService
 import com.fantamomo.slack.approver.slack.appinfo.AppInfoHandler
+import com.fantamomo.slack.approver.slack.appinfo.CommandAppsHandler
 import com.fantamomo.slack.approver.slack.appinfo.UserAppsHandler
 import com.fantamomo.slack.approver.slack.appinfo.AppInfoViews
 import com.fantamomo.slack.approver.slack.appinfo.AppLookup
@@ -124,8 +126,29 @@ object SlackInteractionHandler {
             ?: throw IllegalArgumentException("user_id is missing")
         val text = jsonObject["text"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("text is missing")
 
-        // "info" is the only subcommand team members can use, everything else is for admins only
+        // "info" and "command" are the only subcommands team members can use, everything else is for admins only
         val subcommand = text.trim().substringBefore(' ').lowercase()
+        if (subcommand == "command" || subcommand == "cmd") {
+            if (!isAdmin(userId) && !InstallRequestRepository.isTeamMemberAuthorized(userId)) {
+                logger.warn("Unauthorized user attempted to use the command command: $userId")
+                openUnauthorizedError(responseUrl)
+                return
+            }
+            val slashCommand = CommandOwnership.parseCommand(text.trim().split(Regex("\\s+")).getOrNull(1))
+            if (slashCommand == null) {
+                SlackManager.sendEphemeral(responseUrl) {
+                    section { markdownText(":information_source: Usage: `${Config.SLACK_SLASH_COMMAND} command </command>`, e.g. `${Config.SLACK_SLASH_COMMAND} command /remind`") }
+                }
+                return
+            }
+            val triggerId = jsonObject["trigger_id"]?.jsonPrimitive?.contentOrNull
+            if (triggerId.isNullOrBlank()) {
+                logger.warn("Slash command without trigger_id, can not open the command apps modal")
+                return
+            }
+            CommandAppsHandler.open(userId, triggerId, slashCommand)
+            return
+        }
         if (subcommand == "info") {
             if (!isAdmin(userId) && !InstallRequestRepository.isTeamMemberAuthorized(userId)) {
                 logger.warn("Unauthorized user attempted to use the info command: $userId")
@@ -198,6 +221,9 @@ object SlackInteractionHandler {
                 continue
             }
             if (UserAppsHandler.handleBlockAction(userId, triggerId, actionId, action, json["view"] as? JsonObject)) {
+                continue
+            }
+            if (CommandAppsHandler.handleBlockAction(userId, triggerId, actionId, action)) {
                 continue
             }
 
